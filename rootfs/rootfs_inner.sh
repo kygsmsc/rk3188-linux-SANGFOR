@@ -483,6 +483,15 @@ say() {
 }
 br() { cat "$B/brightness" 2>/dev/null; }
 tr() { cat "$B/trigger" 2>/dev/null; }
+# 第 186 轮：把这条灯的真实"线电平"读出来。LED 类只知道 brightness，
+# 不知道线是高还是低；debugfs 的 gpio 表里能直接看到 out hi / out lo。
+# 蓝灯极性这轮刚由实测改成 ACTIVE_HIGH，万一还不亮，这行就是判据：
+#   ln=...out hi 但灯灭 ⇒ 电路是低电平点亮（极性还得翻回去）
+#   ln=...out hi 且灯亮 ⇒ 极性正确，问题结束
+ln() {
+    mount -t debugfs none /sys/kernel/debug 2>/dev/null
+    grep -m1 'adesk:blue' /sys/kernel/debug/gpio 2>/dev/null | tr -s ' ' | cut -c1-72
+}
 
 # 电源灯（红）开机即亮，与 DTS 的 default-state="on" 同向；写一次兜底
 [ -w "$R/brightness" ] && echo 1 > "$R/brightness" 2>/dev/null
@@ -508,10 +517,12 @@ if [ "$(br)" != "1" ]; then
 else
     effect=default-on
 fi
-say "ready t=$(cut -d. -f1 /proc/uptime 2>/dev/null) via=$effect trig=$(tr) br=$(br)"
+say "ready t=$(cut -d. -f1 /proc/uptime 2>/dev/null) via=$effect br=$(br)"
+say "ready ln=$(ln)"
 # 再过 2 秒复读一次，专门抓"被延迟 work 又改回 0"的竞态
 sleep 2
-say "check t=$(cut -d. -f1 /proc/uptime 2>/dev/null) trig=$(tr) br=$(br)"
+say "check t=$(cut -d. -f1 /proc/uptime 2>/dev/null) br=$(br)"
+say "check ln=$(ln)"
 exit 0
 LEDS
 chmod +x /usr/local/sbin/led-status.sh

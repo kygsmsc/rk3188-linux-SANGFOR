@@ -29,14 +29,15 @@
  *  0.351 poweronpin(197→37)          电源锁存    —— 不建模（由 PMIC/硬件保持；37 属黑名单脚）
  *  0.370 WATCHDOG_PIN(198→38)        外部看门狗  —— 不建模（38 属黑名单脚，方向未验，见 docs）
  *  0.378 req_sys_leds(红207→47, 蓝172→12)        —— gpio-leds（led-red / led-blue）
- *  0.537 mdio 总线                    PHY 挂在 GPIO 模拟 MDIO —— mdio_gpio（GPIO0_B4..GPIO1_A2）
+ *  0.537 mdio 总线                    PHY 挂在 GPIO 模拟 MDIO —— mdio_gpio（GPIO3_D1=MDC / GPIO3_D0=MDIO）
+ *                                     （第 186 轮修正：原注释误写成 GPIO0_B4..GPIO1_A2，与 LED 无冲突）
  *  0.559 rtc_dect(gpio0_b5=13 输入)   RTC 中断    —— hym8563 interrupt（&i2c1）
  *  0.569 vga_ctl(204→44)              出低=选 HDMI —— ms7210 驱动 board_pins_init
  *  0.580 disable_vga_display          ——
  *  0.650 i2c0..i2c4                   —— i2c0/i2c1/i2c2/i2c4 全部 okay
  *  0.710 rk_fb_probe 读 MAC           —— emac nvmem（MAC 从 vendor 区读）
  *  0.711 rk808 probe + set_init 12 路 —— &i2c1 rk808（vdd_cpu/coredcdc3/dcdc4/ldo1..8）
- *  0.765 enable_vga_display + enable_sys_leds  —— led-red default-state="on"、led-blue "off"
+ *  0.765 enable_vga_display + enable_sys_leds  —— led-red default-state="on"、led-blue "off"（蓝=高电平亮，186 更正）
  *  0.785 free_sys_leds + start_watchdog(100ms 翻转) + enable rtl8201f(160→0 拉低+10 次 udelay)
  *                                     —— gpio0 phy_en（hog 拉低）+ emac rmii
  *  1.100 dclk 148.5M + hdmi_config_video        —— MS7210（I2C 0x2b）+ VOP0
@@ -341,15 +342,28 @@
 		 *     两次实物验证过）
 		 * 原厂顺序：先 request 红(207) 再 request 蓝(172)；0.765s 的
 		 * `enable_sys_leds` 把两只都点亮（红=1、蓝=0），之后 blue 当状态灯用。
-		 * 这里对应写成：红 ACTIVE_HIGH + default-state on（上电即亮的电源灯），
-		 * 蓝 ACTIVE_LOW + default-state off（留给用户态当心跳/状态灯）。
+		 * 这里对应写成：红 ACTIVE_HIGH + default-state on（上电即亮的电源灯）。
+		 * 蓝的极性在第 186 轮被实机证据推翻并改正，见下面 led-blue 里的说明。
 		 *
 		 * 之前写的是 <&gpio0 RK_PB7>（=15）和 <&gpio0 RK_PB6>（=14）：
 		 * bank 挂错（两只都在 gpio0 上），引脚号也差着，两只灯其实从没被真正驱动过。
 		 * ============================================================ */
 		led-blue {
+			/*
+			 * 第 186 轮：极性从 ACTIVE_LOW 改成 ACTIVE_HIGH —— 这是实测定的，不是猜的。
+			 *
+			 * 证据（ttl-185，两次独立写法、同一个结果）：
+			 *   184d 收尾写 "none + brightness=1"  → 灯灭
+			 *   185  收尾写 "default-on"（读回 br=1）→ 灯灭
+			 * 也就是「LED 类亮度=1」（ACTIVE_LOW 下 = 输出低电平）对应灯灭。
+			 * 而同一个通道在 500ms/500ms 定时器下能正常闪 —— 说明电路本身是通的，
+			 * 只是"亮"的那个电平是高电平，不是低电平。
+			 * ⇒ 本板蓝灯是"高电平点亮"：ACTIVE_HIGH 后 brightness=1 就把线拉高 = 常亮。
+			 * 若换上后仍不亮，脚本会把 debugfs 里的真实线电平打进串口（out hi / out lo），
+			 * 一看就知道是极性还是别的问题，不必再猜。
+			 */
 			label = "adesk:blue:status";
-			gpios = <&gpio0 RK_PB4 GPIO_ACTIVE_LOW>;
+			gpios = <&gpio0 RK_PB4 GPIO_ACTIVE_HIGH>;
 			default-state = "off";
 		};
 		led-red {
