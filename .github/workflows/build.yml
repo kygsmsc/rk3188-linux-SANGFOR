@@ -1346,6 +1346,9 @@ jobs:
         # 【第 186 轮】三件事：蓝灯极性按实测改正、开机取证心跳、printk 旁路可见性。
         grep -qF 'gpios = <&gpio0 RK_PB4 GPIO_ACTIVE_HIGH>' "$GITHUB_WORKSPACE/kernel/dts/rk3188-adesk-std.dts" \
           || { echo "❌ 186：蓝灯极性没改成 ACTIVE_HIGH（ttl-185 实测 brightness=1 对应灯灭）"; exit 1; }
+        awk '/led-blue {/,/};/' "$GITHUB_WORKSPACE/kernel/dts/rk3188-adesk-std.dts" \
+          | grep -qF 'default-state = "on"' \
+          || { echo "❌ 186：led-blue 的 default-state 不是 on（原厂 0.765s 是两灯一起亮）"; exit 1; }
         grep -qF 'ln=$(ln)' "$GITHUB_WORKSPACE/rootfs/rootfs_inner.sh" \
           || { echo "❌ 186：led-status 没有把 debugfs 的线电平打进日志"; exit 1; }
         grep -qF "grep -m1 'adesk:blue'" "$GITHUB_WORKSPACE/rootfs/rootfs_inner.sh" \
