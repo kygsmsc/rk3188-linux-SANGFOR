@@ -1335,6 +1335,27 @@ jobs:
         grep -qF 'AT8563S' "$GITHUB_WORKSPACE/kernel/dts/rk3188-adesk-std.dts" \
           || { echo "❌ 183 轮：DTS 里没有 AT8563S 定案注释/节点说明"; exit 1; }
         echo "  ✅ 183：蓝灯 = 内核 timer 触发（1Hz×60 → 常亮），RTC = AT8563S@i2c1 0x51"
+        # 【第 184 轮 d】常亮必须走内核 default-on 触发器，并读回状态打日志。
+        # （上一版"清触发 + 手写亮度"实测会灭，见 ttl-184）
+        grep -qF 'echo default-on > ' "$GITHUB_WORKSPACE/rootfs/rootfs_inner.sh" \
+          || { echo "❌ 184d：led-status 收尾没切 default-on 触发器（实测会灭灯）"; exit 1; }
+        grep -qF 'via=$effect trig=$(tr) br=$(br)' "$GITHUB_WORKSPACE/rootfs/rootfs_inner.sh" \
+          || { echo "❌ 184d：led-status 没有读回 trigger/brightness 的日志"; exit 1; }
+        echo "  ✅ 184d：蓝灯收尾 = 内核 default-on + 读回状态打点（灭灯问题可自证）"
+        # 【第 185 轮】显示按原厂：1080p60 缺省 + set_swing 挪到 15.7s + 开机画一次彩条。
+        grep -qE 'MS7210_DEF_HTOTAL[[:space:]]+2200' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 185：驱动缺省时序不是 1080p60（htotal=2200）"; exit 1; }
+        grep -qF 'swing@15.7s' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 185：没有 15.7s 的 set_swing 步骤"; exit 1; }
+        grep -qF 'schedule_delayed_work(&ms->swing_work' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 185：swing_work 没有被排进队列"; exit 1; }
+        grep -qF 'INIT_DELAYED_WORK(&ms->swing_work' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 185：swing_work 没有初始化"; exit 1; }
+        grep -qF 'cancel_delayed_work_sync(&ms->swing_work' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 185：remove 没有取消 swing_work（卸载会踩已释放内存）"; exit 1; }
+        grep -qF 'MODULE_PARM_DESC(paint' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 185：缺 ms7210.paint 开关"; exit 1; }
+        echo "  ✅ 185：1080p60 缺省 / swing 15.7s / paint 彩条开关 齐备"
         # 【第 184 轮】CMDLINE 收口 + i2c 拓扑锁定 + 假 vcc_io 去重。
         grep -q '^CMDLINE:.*init=/sbin/init' "$GITHUB_WORKSPACE/flash/parameter.txt" \
           || { echo "❌ 184 轮：主参数没改成干净启动（init=/sbin/init）"; exit 1; }
@@ -1454,27 +1475,36 @@ jobs:
             raise SystemExit("FAIL: DTB 里没有 hdmi@2b 节点")
         if 'status = "okay"' not in body:
             raise SystemExit("FAIL: hdmi@2b 应为 okay（芯片已在板上，必须 probe）")
-        # 【第 147 轮】回到 720p60：145 轮时芯片在 720p 下自报「输入时序稳定」(CTS bit4=1)、
-        # INFO_STATUS=02，而换到 1080p 后同一套配置变成 CTS=0、INFO_STATUS=00
-        # ⇒ 1080p 反而让芯片的输入侧不满意，先退回芯片认可的这一档，只改一个变量：TMDS 强档。
-        if cell(body, 'ms,pixel-clock') != 74250000:
-            raise SystemExit("FAIL: hdmi@2b 的 ms,pixel-clock 不是 74.25MHz（720p60）")
-        if cell(body, 'ms,htotal') != 1650 or cell(body, 'ms,vtotal') != 750:
-            raise SystemExit("FAIL: hdmi@2b 的 ms,htotal/vtotal 不是 1650x750（720p60）")
+        # 【第 185 轮】回到原厂那一档 1920x1080@60（VIC 16）：
+        # 147 轮退 720p 是为了"只改一个变量"查 TMDS 强档，当时 1080p 的 CTS 不干净；
+        # 现在 swing 已经按原厂 15.7s 时序抬档，再把模式回到原厂的 1080p60。
+        # 用户已确认电视支持 1080p60。
+        if cell(body, 'ms,pixel-clock') != 148500000:
+            raise SystemExit("FAIL: hdmi@2b 的 ms,pixel-clock 不是 148.5MHz（1080p60）")
+        if cell(body, 'ms,htotal') != 2200 or cell(body, 'ms,vtotal') != 1125:
+            raise SystemExit("FAIL: hdmi@2b 的 ms,htotal/vtotal 不是 2200x1125（1080p60）")
         # 注意：原来的写法是 cell(src, 'clock-frequency')，在整棵反编译树上找，
         # 第一个命中是 i2c0/i2c1 的 400000/100000，所以永远判失败。
         # 这里先取 panel-timing 节点 body，再在 body 里取属性。
         pt = node_named(src, 'panel-timing')
         if pt is None:
             raise SystemExit("FAIL: DTB 里没有 panel-timing 节点")
-        if cell(pt, 'clock-frequency') != 74250000:
-            raise SystemExit("FAIL: panel-timing clock-frequency=%s，应为 74250000（720p60）" % cell(pt, 'clock-frequency'))
-        if cell(pt, 'hactive') != 1280 or cell(pt, 'vactive') != 720:
-            raise SystemExit("FAIL: panel-timing 分辨率 %sx%s，应为 1280x720" % (cell(pt, 'hactive'), cell(pt, 'vactive')))
-        if cell(pt, 'hfront-porch') != 110 or cell(pt, 'hsync-len') != 40 or cell(pt, 'hback-porch') != 220:
-            raise SystemExit("FAIL: panel-timing 行时序不是 720p60（110/40/220）")
-        if cell(pt, 'vfront-porch') != 5 or cell(pt, 'vsync-len') != 5 or cell(pt, 'vback-porch') != 20:
-            raise SystemExit("FAIL: panel-timing 场时序不是 720p60（5/5/20）")
+        if cell(pt, 'clock-frequency') != 148500000:
+            raise SystemExit("FAIL: panel-timing clock-frequency=%s，应为 148500000（1080p60）" % cell(pt, 'clock-frequency'))
+        if cell(pt, 'hactive') != 1920 or cell(pt, 'vactive') != 1080:
+            raise SystemExit("FAIL: panel-timing 分辨率 %sx%s，应为 1920x1080" % (cell(pt, 'hactive'), cell(pt, 'vactive')))
+        if cell(pt, 'hfront-porch') != 88 or cell(pt, 'hsync-len') != 44 or cell(pt, 'hback-porch') != 148:
+            raise SystemExit("FAIL: panel-timing 行时序不是 1080p60（88/44/148）")
+        if cell(pt, 'vfront-porch') != 4 or cell(pt, 'vsync-len') != 5 or cell(pt, 'vback-porch') != 36:
+            raise SystemExit("FAIL: panel-timing 场时序不是 1080p60（4/5/36）")
+        # 【第 185 轮】两边必须自洽：芯片侧 htotal/vtotal 与面板侧逐项相加的结果一致，
+        # 差 1 个像素 DVIN 就量不出 stable，这类"改了一边忘了另一边"必须让 CI 拦住。
+        if (cell(body, 'ms,htotal') != cell(pt, 'hactive') + cell(pt, 'hfront-porch')
+                + cell(pt, 'hsync-len') + cell(pt, 'hback-porch')):
+            raise SystemExit("FAIL: ms,htotal 与 panel-timing 的 行有效+前肩+同步+后肩 不相等")
+        if (cell(body, 'ms,vtotal') != cell(pt, 'vactive') + cell(pt, 'vfront-porch')
+                + cell(pt, 'vsync-len') + cell(pt, 'vback-porch')):
+            raise SystemExit("FAIL: ms,vtotal 与 panel-timing 的 场有效+前肩+同步+后肩 不相等")
         # 回到 145 轮的状态：负极性同步 + 芯片翻转开关一致（ms,hsync-negative / ms,vsync-negative 必须在）
         if cell(pt, 'hsync-active') != 0 or cell(pt, 'vsync-active') != 0:
             raise SystemExit("FAIL: panel-timing 同步极性应回到负极性（hsync-active=0 / vsync-active=0）")
@@ -1523,7 +1553,7 @@ jobs:
             raise SystemExit("FAIL: panel 缺 remote-endpoint（面板没接到 VOP 上）")
         if int(m.group(1), 0) not in ph:
             raise SystemExit("FAIL: panel 的 remote-endpoint 没指向 vop@1010c000 的 endpoint（还挂在别的 VOP 上）")
-        print("  OK: hdmi@2b=okay + 720p60（74.25MHz、1650x750、负极性）时序 + enable-gpios(GPIO3_B2/bit10)"
+        print("  OK: hdmi@2b=okay + 1080p60（148.5MHz、2200x1125、负极性、与面板逐项自洽）+ enable-gpios(GPIO3_B2/bit10)"
               " + vop0=okay 且不带 pinctrl（LCDC0 专用焊盘）、面板 endpoint 指回 vop0、vop1=disabled")
         PYEOF
 
