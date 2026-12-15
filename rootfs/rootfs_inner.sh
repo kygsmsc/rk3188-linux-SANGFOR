@@ -482,15 +482,17 @@ say() {
     echo "LED $*" > /dev/ttyS2 2>/dev/null
 }
 br() { cat "$B/brightness" 2>/dev/null; }
-tr() { cat "$B/trigger" 2>/dev/null; }
+trig_val() { cat "$B/trigger" 2>/dev/null; }
 # 第 186 轮：把这条灯的真实"线电平"读出来。LED 类只知道 brightness，
 # 不知道线是高还是低；debugfs 的 gpio 表里能直接看到 out hi / out lo。
 # 蓝灯极性这轮刚由实测改成 ACTIVE_HIGH，万一还不亮，这行就是判据：
 #   ln=...out hi 但灯灭 ⇒ 电路是低电平点亮（极性还得翻回去）
 #   ln=...out hi 且灯亮 ⇒ 极性正确，问题结束
+# 注意：不要把这里的 tr 写成裸 tr —— 本脚本里曾有同名 shell 函数把 /bin/tr 顶掉，
+# 结果这一行管道被函数接管，ln= 打出来的是 trigger 列表（ttl-186 就是这么坏的）。
 ln() {
     mount -t debugfs none /sys/kernel/debug 2>/dev/null
-    grep -m1 'adesk:blue' /sys/kernel/debug/gpio 2>/dev/null | tr -s ' ' | cut -c1-72
+    grep -m1 'adesk:blue' /sys/kernel/debug/gpio 2>/dev/null | command tr -s ' ' | cut -c1-72
 }
 
 # 电源灯（红）开机即亮，与 DTS 的 default-state="on" 同向；写一次兜底
@@ -501,7 +503,7 @@ echo none > "$B/trigger" 2>/dev/null
 if echo timer > "$B/trigger" 2>/dev/null; then
     echo 500 > "$B/delay_on"  2>/dev/null
     echo 500 > "$B/delay_off" 2>/dev/null
-    say "blink-start t=$(cut -d. -f1 /proc/uptime 2>/dev/null) trig=$(tr)"
+    say "blink-start t=$(cut -d. -f1 /proc/uptime 2>/dev/null) trig=$(trig_val | command tr -s ' ' | cut -c1-40)"
     sleep 60
 fi
 
