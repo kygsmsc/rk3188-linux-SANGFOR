@@ -1222,6 +1222,46 @@ jobs:
         grep -qF 'ifdef CONFIG_FRAMEBUFFER_CONSOLE' drivers/video/ms7210/ms7210.c \
           || { echo "❌ 189：驱动没按 fbcon 关掉彩条覆盖（会把启动日志盖掉）"; exit 1; }
         echo "  ✅ 189：红灯即亮/蓝灯 1s 起闪 8s 转常亮 | eMMC 48MHz(DT+cru+clk flag) | 首启一次性扩容 | HDMI 控制台+USB 键鼠+电源键策略"
+
+        # DTS 语法体检（189）：块注释必须闭合，且注释外不许出现以 '*' 开头的行。
+        # 教训：188 清轮次痕迹时删掉了 '/*'，却留下 ' * 正文'，DTC 直接
+        #   rk3188-adesk-std.dts:551.5-6 syntax error；而"数大括号"根本查不出来
+        #   （注释体里没有括号），所以必须单独做这一条。
+        python3 - "$GITHUB_WORKSPACE/kernel/dts/rk3188-adesk-std.dts" <<'DTSCHK'
+        import sys
+        txt = open(sys.argv[1], encoding='utf-8').read()
+        i = 0; n = len(txt); inc = False; ins = False; line = 1; bad = []
+        while i < n:
+            ch = txt[i]
+            if ch == '\n':
+                line += 1; i += 1; continue
+            if inc:
+                if txt.startswith('*/', i):
+                    inc = False; i += 2; continue
+                i += 1; continue
+            if ins:
+                if ch == '\\':
+                    i += 2; continue
+                if ch == '"':
+                    ins = False
+                i += 1; continue
+            if txt.startswith('/*', i):
+                inc = True; i += 2; continue
+            if txt.startswith('//', i):
+                j = txt.find('\n', i); i = (j if j != -1 else n); continue
+            if ch == '"':
+                ins = True; i += 1; continue
+            if ch == '*':
+                prev = txt.rfind('\n', 0, i) + 1
+                if txt[prev:i].strip() == '':
+                    bad.append(line)
+            i += 1
+        if inc:
+            print("❌ DTS 块注释未闭合"); sys.exit(1)
+        if bad:
+            print("❌ DTS 注释外出现 '*' 行（坏掉的注释续行）：", bad[:10]); sys.exit(1)
+        print("  ✅ DTS 注释结构完整（无孤儿 '*' 行、注释全闭合）")
+        DTSCHK
         # 显示按原厂：1080p60 缺省 + set_swing 挪到 15.7s + 开机画一次彩条。
         grep -qF 'schedule_delayed_work(&ms->swing_work' drivers/video/ms7210/ms7210.c \
           || { echo "❌ 185：swing_work 没有被排进队列"; exit 1; }
