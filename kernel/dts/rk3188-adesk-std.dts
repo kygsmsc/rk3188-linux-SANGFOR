@@ -476,7 +476,7 @@
 	 * hym8563 驱动与 PCF8563 家族寄存器同构（控制/时间/闹钟 0x00~0x0F），
 	 * AT8563S 直接用它驱动即可；电池有心跳时断电走时。
 	 * 开机自检（进 login 后跑）：cat /sys/class/leds 不需要，看这三条：
-	 *   cat /sys/class/rtc/rtc*/name     → 应出现 hym8563
+	 *   cat /sys/class/rtc/rtc0/name     → 应出现 hym8563（rtc0 或 rtc1 视枚举）
 	 *   i2cdetect -y -r 1                → 应看到 0x51
 	 *   hwclock -r; sleep 5; hwclock -r  → 两次读数在走
 	 * ---------------------------------------------------------------- */
