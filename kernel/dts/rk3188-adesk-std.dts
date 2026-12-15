@@ -37,7 +37,8 @@
  *  0.650 i2c0..i2c4                   —— i2c0/i2c1/i2c2/i2c4 全部 okay
  *  0.710 rk_fb_probe 读 MAC           —— emac nvmem（MAC 从 vendor 区读）
  *  0.711 rk808 probe + set_init 12 路 —— &i2c1 rk808（vdd_cpu/coredcdc3/dcdc4/ldo1..8）
- *  0.765 enable_vga_display + enable_sys_leds  —— led-red default-state="on"、led-blue "off"（蓝=高电平亮，186 更正）
+ *  0.765 enable_vga_display + enable_sys_leds  —— 两只灯同亮：led-red / led-blue 都 default-state="on"
+ *                                     （蓝灯 186 更正为高电平点亮 + 上电即亮，对齐原厂）
  *  0.785 free_sys_leds + start_watchdog(100ms 翻转) + enable rtl8201f(160→0 拉低+10 次 udelay)
  *                                     —— gpio0 phy_en（hog 拉低）+ emac rmii
  *  1.100 dclk 148.5M + hdmi_config_video        —— MS7210（I2C 0x2b）+ VOP0
@@ -364,7 +365,15 @@
 			 */
 			label = "adesk:blue:status";
 			gpios = <&gpio0 RK_PB4 GPIO_ACTIVE_HIGH>;
-			default-state = "off";
+			/*
+			 * 第 186 轮补：default-state 从 "off" 改成 "on" —— 对齐原厂。
+			 * 原厂 0.765s 的 enable_sys_leds 是"两只一起点亮"（红=1、蓝=0，
+			 * 蓝在它那套里是低电平点亮）。我们这版极性按实测改成 ACTIVE_HIGH
+			 * 之后，"on" = 拉高 = 亮，于是开机 1~2 秒内蓝灯也会亮起来，
+			 * 直到 11 秒 led-status 接管改成 1Hz 闪烁 —— 与你描述的
+			 * "短按电源后红灯先亮、1~2 秒后蓝灯也亮、8~9 秒开始闪"完全对上。
+			 */
+			default-state = "on";
 		};
 		led-red {
 			label = "adesk:red:power";
