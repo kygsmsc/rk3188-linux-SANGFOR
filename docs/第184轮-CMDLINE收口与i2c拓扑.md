@@ -16,8 +16,8 @@
 
 `flash/parameter.txt` 的 CMDLINE：
 
-- `init=/usr/local/sbin/preinit.sh` → **`init=/sbin/init`**
-- 删掉实验参数 **`clk_ignore_unused pd_ignore_unused`**（173/174 轮为排查卡死加的，实测无效；原厂没有）
+- `init=/usr/local/sbin/preinit.sh` → **`init=/sbin/init`**（撤掉 init 前置脚本，真正交给 systemd）
+- `clk_ignore_unused pd_ignore_unused` **保留**（见下方"184c 修正"：原计划这两项一起撤，实际按单变量原则先留）
 
 同步改了 `parameter-1cpu.txt`、`parameter-noconsole.txt`、`parameter-1cpu-noconsole.txt`（这三件必须严格等于"主参数 + maxcpus=1 / 去掉 console"，否则 A/B 失效）。
 
@@ -106,3 +106,21 @@ Actions 报：
    - 只查**行首就是节点名**的 `vga_edid` / `eeprom@50`（注释里的历史说明不算）
 
 本地复跑：`&i2c0` 区间里确实是 disabled、真节点里没有 0x50、`vcc_io` 只剩一处、YAML 6 个 step `bash -n` 全过、DTS 大括号 85/85。
+
+## 打包报错与修复（第 184 轮 c）
+
+打包步骤（`set -euo pipefail` 那段）报：
+
+```
+❌ CMDLINE 缺 clk_ignore_unused / pd_ignore_unused（174 轮的关键项）
+```
+
+**原因**：我在 184 里把这两项从主参数删了，但 174 轮在打包脚本里钉了一条"必须在"的守卫——因为 174 的定性是"所有死点都在 `Disabling unused clocks / unused power domains` 之后"，留着这两项是为了保住那条线索。
+
+**修法**：把 `clk_ignore_unused pd_ignore_unused` 原样放回主参数（以及 1cpu / noconsole / 1cpu-noconsole 三个派生件），并撤掉我自己新加的那条"不许出现"的 184 守卫。
+
+**为什么这次不硬撤**：init 从 preinit 换成 /sbin/init 是"启动主体"的改变；撤掉这两个时钟/电源域参数是另一个独立变量，会重新打开"未用时钟被关掉"的可能。一次只动一个变量，出问题才知道是谁。等卡死真正定性后，再单独一包撤它们。
+
+同时把 `parameter-normal.txt` 恢复成**老 preinit 回退件**（`init=/usr/local/sbin/preinit.sh`，除该字段外与主参数逐字相同），这样 A/B 对照依旧成立。
+
+本地复算：init 双向断言 ✅、`1cpu = 主 + maxcpus=1` ✅、两条 noconsole 派生 ✅、主参数仍含 `clk_ignore_unused pd_ignore_unused` ✅；YAML `safe_load` ✅；6 个 step `bash -n` 全过。
