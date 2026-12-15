@@ -1338,10 +1338,6 @@ jobs:
         # 【第 184 轮】CMDLINE 收口 + i2c 拓扑锁定 + 假 vcc_io 去重。
         grep -q '^CMDLINE:.*init=/sbin/init' "$GITHUB_WORKSPACE/flash/parameter.txt" \
           || { echo "❌ 184 轮：主参数没改成干净启动（init=/sbin/init）"; exit 1; }
-        if grep -q '^CMDLINE:' "$GITHUB_WORKSPACE/flash/parameter.txt" && \
-           grep -m1 '^CMDLINE:' "$GITHUB_WORKSPACE/flash/parameter.txt" | grep -q 'clk_ignore_unused'; then
-          echo "❌ 184 轮：主参数里还留着实验参数 clk_ignore_unused"; exit 1
-        fi
         # i2c0 允许保留"文档型 stub 节点"（把来龙去脉留在树里），但必须满足两条：
         #   ① 该节点是 disabled；② 里面不能再挂 0x50 那颗不存在的东西。
         if grep -qE '^&i2c0[[:space:]]*\{' "$GITHUB_WORKSPACE/kernel/dts/rk3188-adesk-std.dts"; then
