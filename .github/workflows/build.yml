@@ -1195,8 +1195,8 @@ jobs:
           || { echo "❌ 155 轮没有照原厂算频率（0x001e * 2700 >> 12）"; exit 1; }
         grep -qF '155 %s: 实测 ch0=%u ch1=%u ch2=%u freq=%u(原始 %u) => timing_stable=%u' drivers/video/ms7210/ms7210.c \
           || { echo "❌ 155 轮没有把 ch0/ch1/ch2/freq/stable 打出来"; exit 1; }
-        grep -qF 'ch0≈1650(行总) ch1≈750(场总) ch2≈1280(行有效)' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 155 轮没有把 720p 期望值写进对照行"; exit 1; }
+        grep -qF '期望（按 DTS）ch0≈%u(行总) ch1≈%u(场总) ch2≈%u(行有效)' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 155 轮没有把期望值（按 DTS 动态取）写进对照行"; exit 1; }
         grep -qF '155 bringup: timing_stable=%d' drivers/video/ms7210/ms7210.c \
           || { echo "❌ 155 轮没有照原厂上升沿语义复拉 TX"; exit 1; }
         grep -qF 'ms7210_dvin_measure_dump(ms, ' drivers/video/ms7210/ms7210.c \
@@ -1339,9 +1339,26 @@ jobs:
         # （上一版"清触发 + 手写亮度"实测会灭，见 ttl-184）
         grep -qF 'echo default-on > ' "$GITHUB_WORKSPACE/rootfs/rootfs_inner.sh" \
           || { echo "❌ 184d：led-status 收尾没切 default-on 触发器（实测会灭灯）"; exit 1; }
-        grep -qF 'via=$effect trig=$(tr) br=$(br)' "$GITHUB_WORKSPACE/rootfs/rootfs_inner.sh" \
-          || { echo "❌ 184d：led-status 没有读回 trigger/brightness 的日志"; exit 1; }
+        grep -qF 'via=$effect br=$(br)' "$GITHUB_WORKSPACE/rootfs/rootfs_inner.sh" \
+          || { echo "❌ 184d：led-status 没有读回 brightness 的日志"; exit 1; }
         echo "  ✅ 184d：蓝灯收尾 = 内核 default-on + 读回状态打点（灭灯问题可自证）"
+
+        # 【第 186 轮】三件事：蓝灯极性按实测改正、开机取证心跳、printk 旁路可见性。
+        grep -qF 'gpios = <&gpio0 RK_PB4 GPIO_ACTIVE_HIGH>' "$GITHUB_WORKSPACE/kernel/dts/rk3188-adesk-std.dts" \
+          || { echo "❌ 186：蓝灯极性没改成 ACTIVE_HIGH（ttl-185 实测 brightness=1 对应灯灭）"; exit 1; }
+        grep -qF 'ln=$(ln)' "$GITHUB_WORKSPACE/rootfs/rootfs_inner.sh" \
+          || { echo "❌ 186：led-status 没有把 debugfs 的线电平打进日志"; exit 1; }
+        grep -qF "grep -m1 'adesk:blue'" "$GITHUB_WORKSPACE/rootfs/rootfs_inner.sh" \
+          || { echo "❌ 186：led-status 的 ln() 没读 gpio 表"; exit 1; }
+        grep -qF 'ms7210_hb2_thread' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 186：没有取证心跳线程"; exit 1; }
+        grep -qF '[j=%lu]' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 186：心跳没打 j= 毫秒戳"; exit 1; }
+        grep -qF 'ms7210_uart_raw' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 186：裸 UART 通道没抽出来"; exit 1; }
+        grep -qF 'keep_bootcon' "$GITHUB_WORKSPACE/flash/parameter.txt" \
+          || { echo "❌ 186：主参数没有 keep_bootcon（printk 被抱死时就没备份通道了）"; exit 1; }
+        echo "  ✅ 186：蓝灯极性=ACTIVE_HIGH + 线电平日志 + 裸 UART 心跳 + keep_bootcon"
         # 【第 185 轮】显示按原厂：1080p60 缺省 + set_swing 挪到 15.7s + 开机画一次彩条。
         grep -qE 'MS7210_DEF_HTOTAL[[:space:]]+2200' drivers/video/ms7210/ms7210.c \
           || { echo "❌ 185：驱动缺省时序不是 1080p60（htotal=2200）"; exit 1; }
