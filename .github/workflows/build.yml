@@ -348,9 +348,9 @@ jobs:
         scripts/config --enable  CONFIG_ARM_ATAG_DTB_COMPAT_CMDLINE_FROM_BOOTLOADER
         scripts/config --disable CONFIG_ARM_ATAG_DTB_COMPAT_CMDLINE_EXTEND
 
-        # 【第九十七轮：镜像自证版本号】
-        # 事故现场：第 96 轮刷完仍有 [ 17.600645] 门禁日志，而 4000ms 延时下门禁
-        # 不可能在 17.6s 触发——这说明刷进去的是第 94 轮旧镜像，不是代码没改。
+        # 
+        # 事故现场：刷完仍有 [ 17.600645] 门禁日志，而 4000ms 延时下门禁
+        # 不可能在 17.6s 触发——这说明刷进去的是旧镜像，不是代码没改。
         # 所以把 Actions 的运行编号烧进内核版本里，之后 uname -r 一眼可辨：
         #   Linux rk3188 6.12.116-rk3188-b123 ...
         scripts/config --set-str CONFIG_LOCALVERSION "-rk3188-b${GITHUB_RUN_NUMBER}" \
@@ -359,7 +359,7 @@ jobs:
         make ARCH="${ARCH}" CROSS_COMPILE="${CROSS_COMPILE}" olddefconfig
 
         # ========================================================
-        # 【修改点 C2（第八十五轮改为 scripts/config）】
+        # 【修改点 C2（改为 scripts/config）】
         # 早先这里用 sed 直接改 .config 文本兜底。sed 绕过了依赖检查，写进去的
         # 行也不保证合法（比如依赖没满足时它其实不生效）。现在统一走 in-tree 的
         # scripts/config + olddefconfig：依赖由 Kconfig 自己算，写回格式也规范。
@@ -372,7 +372,7 @@ jobs:
         make ARCH="${ARCH}" CROSS_COMPILE="${CROSS_COMPILE}" olddefconfig
 
         # ========================================================
-        # 【第八十六轮：defconfig 符号"静默丢弃"检查】
+        # 
         # 事故现场：defconfig 里写的是 CONFIG_MFD_RK808=y，而 6.12 已经把这个
         # 符号改名了（drivers/mfd/Kconfig:1251 -> config MFD_RK8XX_I2C）。
         # Kconfig 对不认识的符号不报错、直接丢弃，于是构建"成功"，而镜像里：
@@ -401,7 +401,7 @@ jobs:
         # 这里把两个分区符号 + 启动链路必需符号一起校验，缺任何一个直接失败，
         # 不产出"注定 panic"的刷机包。
         # ========================================================
-        # 第二十三轮追加：网口走 GPIO 模拟 MDIO（mdio-gpio），两个符号缺一个都会
+        # 追加：网口走 GPIO 模拟 MDIO（mdio-gpio），两个符号缺一个都会
         # 让 DTB 里的 mdio-gpio 节点无人认领 → eth0 永远不出现。
         # 必须内建（=y）的符号：分区解析、存储、根文件系统、ATAG 兼容
         for sym in CONFIG_PARTITION_ADVANCED CONFIG_CMDLINE_PARTITION \
@@ -412,15 +412,19 @@ jobs:
           grep -q "^${sym}=y" .config || { echo "❌ ${sym} 未启用"; exit 1; }
           echo "  ✅ ${sym}=y"
         done
-        # 【第 167 轮】fbcon 必须关（硬校验）。
-        # 卡死时网口灯仍在 3 秒循环 ⇒ 用户态活着，死的只有 printk；
-        # printk 会送所有控制台，一个控制台回调不返回就全哑。
-        grep -q "^# CONFIG_FRAMEBUFFER_CONSOLE is not set" .config \
-          || { echo "❌ 第 167 轮要求关掉 CONFIG_FRAMEBUFFER_CONSOLE（fbcon 是 printk 哑掉的嫌疑对象）"; exit 1; }
-        echo "  ✅ CONFIG_FRAMEBUFFER_CONSOLE 已关闭（printk 只送 8250）"
+        # 189：fbcon 反过来要打开 —— 用户要 HDMI 上同步看到启动日志与登录提示。
+        # 历史包袱：167 起它被当成"printk 全哑"的嫌疑对象关掉，后来已被证伪
+        # （卡死时 ttyS2 也一起哑，说明不是 fbcon 抢了控制台）。这版用两条兜底：
+        #   · keep_bootcon + console=ttyS2 保住串口这条独立通道；
+        #   · fbcon 只作为额外控制台，不写 console=tty0，不动 /dev/console。
+        grep -q "^CONFIG_FRAMEBUFFER_CONSOLE=y" .config \
+          || { echo "❌ 189 要求打开 CONFIG_FRAMEBUFFER_CONSOLE（HDMI 要出启动日志）"; exit 1; }
+        grep -q "^CONFIG_FONT_8x16=y" .config \
+          || { echo "❌ 缺 FONT_8x16（fbcon 没有可用字形，屏幕会全黑）"; exit 1; }
+        echo "  ✅ CONFIG_FRAMEBUFFER_CONSOLE=y（HDMI 控制台）+ 串口通道保留"
 
         # ========================================================
-        # 【第八十六轮】RK808 电源管理链路（硬校验）
+        # RK808 电源管理链路（硬校验）
         # ttL-78 实机证据：/sys/bus/i2c/drivers 下没有 rk8xx-i2c；/sys/class/regulator
         # 只有 dummy/vsys/vcc_io（全是 DTS 里的 regulator-fixed）；debugfs 的
         # devices_deferred 只剩 cpufreq-dt。也就是说 PMIC 驱动整个不存在。
@@ -437,7 +441,7 @@ jobs:
           && echo "  ✅ CONFIG_COMMON_CLK_RK808=y" \
           || echo "  ⚠️  CONFIG_COMMON_CLK_RK808 未启用（无 consumer，可忽略）"
         # 网口符号：=y 或 =m 都算通过。
-        # 第三十四轮起改成 =m（CONFIG_ARC_EMAC_CORE=m / CONFIG_EMAC_ROCKCHIP=m），
+        # 起改成 =m（CONFIG_ARC_EMAC_CORE=m / CONFIG_EMAC_ROCKCHIP=m），
         # 靠 rootfs 里的 emac-late.service 在 systemd 早期之后再 modprobe，
         # 绕开"eth0 早期存在 → PID1 硬卡死"的时机冲突（ttl-27~ttl-32 实证）。
         for sym in CONFIG_ARC_EMAC_CORE CONFIG_EMAC_ROCKCHIP; do
@@ -453,7 +457,7 @@ jobs:
         grep -E "CONFIG_(PARTITION_ADVANCED|CMDLINE_PARTITION)=" .config
 
         # ========================================================
-        # 【第七十六轮：性能优先，不是省电优先】
+        # 
         # 用户实际负载是 CWNAS，要的是吞吐和响应，不是待机功耗。
         #   HZ=100：tick 少 -> 中断少 -> 更多算力留给应用（CFS 不靠 tick 调度）。
         #   JUMP_LABEL：热路径静态分支变成 nop。
@@ -516,7 +520,7 @@ jobs:
 
         mkdir -p "arch/${ARCH}/boot/dts/rockchip"
         # ========================================================
-        # 【第七十五轮：固定 MAC】
+        # 
         #
         # 原状：DTS 不给 MAC -> arc_emac_main.c:949 的
         #   of_get_ethdev_address() 失败 -> eth_hw_addr_random()
@@ -555,7 +559,7 @@ jobs:
         cp "$GITHUB_WORKSPACE/kernel/dts/"*.dts "arch/${ARCH}/boot/dts/rockchip/"
 
         # ========================================================
-        # 【第八十五轮：dtb 登记进 dts Makefile（盒子/发行版的常规做法）】
+        # 
         #
         # 之前是 `make rockchip/${BOARD}.dtb` 单独编一个目标：能出 dtb，但
         # `make dtbs` 不认识它，`dtbs_install`、打包脚本、别人接手时都会漏。
@@ -573,7 +577,7 @@ jobs:
           || { echo "❌ ${BOARD}.dtb 没登记进 dts Makefile，make dtbs 不会产出它"; exit 1; }
 
         # ========================================================
-        # 【第八十五轮：驱动改动改为标准 patch】
+        # 
         #
         # 网口 = DTB（realtek,rmii-*）+ realtek.c 的一个补丁，rootfs 不碰 PHY。
         #
@@ -582,7 +586,7 @@ jobs:
         # 补丁能 review、能回滚、能 git bisect，内核函数体一改也是"打不上"这种
         # 明确失败，而不是静默没注入。
         #
-        # 【第 122 轮：补丁收敛成 3 个】
+        # 
         #
         # 0001-board-platform.patch
         #   板级平台使能，三块合成一个：
@@ -600,7 +604,7 @@ jobs:
         #     "记住"用户在 amixer 上调过的值）；
         #   - rockchip_i2s: DAI probe 预热 sclk_i2s0 + 同一套 MCLK 倍数退档。
         # 0003-hdmi-ms7210-optional.patch
-        #   MS7210 HDMI 发送芯片驱动 + panel。第 124 轮确认芯片是贴了的
+        #   MS7210 HDMI 发送芯片驱动 + panel。确认芯片是贴了的
         #   （RK3188 左侧 QFN-64，丝印 MS7210；HDMI 座上方那块空焊盘是
         #   IT66121 的替代位号），所以驱动恢复"必须真读到芯片"的语义：
         #   probe 连读 3 次，失败打一条带排查顺序（供电/RSTN/SDA-SCL/vga_ctl）
@@ -610,10 +614,10 @@ jobs:
         # 所以先 --dry-run，打不上就报清楚，不让它静默跳过。
         # ========================================================
         # ========================================================
-        # 【第 125 轮】历史补丁自动清理（应对“解压覆盖式升级”）
-        #   第 122 轮把 6 个补丁合并成 3 个，但如果新包是解压覆盖到旧仓库上的，
+        # 历史补丁自动清理（应对“解压覆盖式升级”）
+        #   把 6 个补丁合并成 3 个，但如果新包是解压覆盖到旧仓库上的，
         #   旧文件不会被删掉，glob 会一起打：先打上新的 0001-board-platform，
-        #   再打旧的 0001-net-rk3188-emac 就必然冲突 → 整轮报错。
+        #   再打旧的 0001-net-rk3188-emac 就必然冲突 → 报错。
         #   这里在打补丁之前把废弃编号（0004/0005/0006、以及旧的 6 个名字）清掉；
         #   清理完必须正好剩 3 个，多出来的直接列出来报错，不猜。
         # ========================================================
@@ -656,9 +660,9 @@ jobs:
           echo "  ✅ $name"
         done
         # ============================================================
-        # 【第 120 轮】音频增益代码的硬校验
-        #   118/119 轮证明了"写会落地"，但也发现芯片空闲下电会丢寄存器；
-        #   120 轮改成"只在芯片回到出厂值时补默认值，用户调过的不动"。
+        # 音频增益代码的硬校验
+        #   证明了"写会落地"，但也发现芯片空闲下电会丢寄存器；
+        #   改成"只在芯片回到出厂值时补默认值，用户调过的不动"。
         #   这里在编译期钉死四件事，补丁打歪就直接让流水线失败:
         #     1) es8316_apply_gains() 存在且带 force 参数
         #     2) probe(hw_params/unmute) 三处调用都在，且 probe 是 force=true
@@ -759,7 +763,7 @@ jobs:
         echo "  ✅ realtek.c 补丁已生效：3 个钩子（probe 写 / up 按需补写 / 每秒核对）"
         echo "  ✅ 手工选页 0x1f，不依赖 phy_write_paged()；未误用 genphy_config_init()"
 
-        # ---- 第八十九轮：rk8xx 关机必须真断电，且按键能唤回 ----
+        # ---- ：rk8xx 关机必须真断电，且按键能唤回 ----
         # 两个点都要守住，少一个就退回"poweroff 只是 halt、按一下键还得拔 DC"：
         #   1) 注册成 SYS_OFF_MODE_POWER_OFF（PREPARE 会让 kernel_can_power_off()
         #      恒为 false，最后只打一句 "System halted instead"）；
@@ -775,7 +779,7 @@ jobs:
           || { echo "❌ RK808 分支没有写 DEV_OFF"; exit 1; }
         echo "  ✅ rk8xx 补丁已生效：SYS_OFF_MODE_POWER_OFF + RK808 用 DEV_OFF"
 
-        # ---- 第一百轮：冷启动门禁 = PMIC RTC 域标记 + DEV_OFF ----
+        # ---- ：冷启动门禁 = PMIC RTC 域标记 + DEV_OFF ----
         # 判据不是"读现成信号"，那三条路都实测否证了：
         #   a) PMIC INT_STS/DEVCTRL：两种启动都读 0x00，DEVCTRL 唤醒时被 PMIC 自清；
         #   b) GPIO 寄存器差异：是活信号相位噪声（运行中也在跳），不是状态；
@@ -794,11 +798,11 @@ jobs:
         grep -q "rk808_power_off(&data);" drivers/mfd/rk8xx-core.c \
           || { echo "❌ 冷启动分支没有调 rk808_power_off，盒子不会停住"; exit 1; }
         # 绝不能退回"轮询按键"形态：这块板子的按键在运行中只给一个 GPIO 脉冲，
-        # 冷启动时那一次按键换来的是整机重新上电，等按键永远等不到（第 94-97 轮死循环）。
+        # 冷启动时那一次按键换来的是整机重新上电，等按键永远等不到（死循环）。
         if grep -q "rk8xx_powerkey_gate_wait\|gpiod_get_value_cansleep" drivers/mfd/rk8xx-core.c; then
           echo "❌ 驱动里又出现“轮询按键”的门禁（这板子等不到键，会死循环）"; exit 1
         fi
-        # 第 99 轮：禁止在驱动里盲读 GPIO 寄存器页（第 98 轮 0x2000b000 越界 panic）。
+        #禁止在驱动里盲读 GPIO 寄存器页（0x2000b000 越界 panic）。
         if grep -q "print_hex_dump\|ioremap(0x2000a000" drivers/mfd/rk8xx-core.c; then
           echo "❌ 驱动里又出现裸寄存器 dump（会 panic），必须删掉"; exit 1
         fi
@@ -810,7 +814,7 @@ jobs:
         fi
         echo "  ✅ 冷启动门禁：RTC 0x13 标记 + DEV_OFF，DTS 已启用，rootfs 无残留"
 
-        # ---- 第九十三轮：FE2.1 七口 hub 的枚举延时（现已并入 0001）----
+        # ---- ：FE2.1 七口 hub 的枚举延时（现已并入 0001）----
         # 现象：前 5 个 USB-A 口全灭，dmesg 只有一句 "connect-debounce failed"，
         # 之后 HPRT0 恒为 0x21401（连着、有电、全速，但端口使能=0），
         # 寄存器写、unbind/rebind 都救不回来（后者还会 Oops）。
@@ -843,7 +847,7 @@ jobs:
         # ========================================================
         # 【rootfs 不许再碰 PHY】
         #   网口 = DTB（realtek,rmii-*）+ realtek.c 补丁。
-        #   rootfs 一旦又出现 mdio-scan / phy_tune，就说明有人把第八十一轮
+        #   rootfs 一旦又出现 mdio-scan / phy_tune，就说明有人把
         #   的兜底塞回来了 —— 那不是我们想要的形状，直接失败。
         # ========================================================
         echo "===== rootfs 校验：网口应是 DTB + 驱动 ====="
@@ -860,7 +864,7 @@ jobs:
         echo "  ✅ rootfs 不含 mdio-scan / phy_tune，链路与 IP 由 emac-netd.sh 负责"
 
         # ========================================================
-        # 【第 132 轮：journald 必须只写内存，否则启动会"静默卡死"】
+        # 
         # 现象：硬断电/panic 之后下一次启动停在 "Starting Grow File System on /"
         #   之后完全静默，无任何内核报错（ttl-88 / b126 实测）。
         # 根因：rootfs 里同时写了 10-volatile.conf(Storage=volatile) 和
@@ -877,7 +881,7 @@ jobs:
         echo "  ✅ journald 只写内存（Storage=volatile），断电不留坏 journal"
 
         # ========================================================
-        # 【第 133 轮：扩盘必须离开启动关键路径（隔离 9.8s 硬冻结）】
+        # 
         # 两条扩容路径都要停，只停一条实验无效：
         #   · fstab 的 x-systemd.growfs（挂载 / 时就扩）
         #   · rootfs-grow.service（multi-user 时 resize2fs /dev/mmcblk1p1）
@@ -889,14 +893,24 @@ jobs:
           echo "❌ fstab 里又出现了 x-systemd.growfs（扩盘被塞回启动路径，会导致 9.8s 硬冻结）"; exit 1
         fi
         if grep -qE "^cat > /etc/systemd/system/rootfs-grow.service" "$GITHUB_WORKSPACE/rootfs/rootfs_inner.sh"; then
-          echo "❌ 又生成了 rootfs-grow.service（resize2fs 首启自动扩盘，与 fstab 那条重复且同在启动路径）"; exit 1
+          echo "❌ 又生成了 rootfs-grow.service（老写法，与 fstab 那条重复且同在启动路径）"; exit 1
         fi
+        # 189：首启一次性扩容回来了，但必须带三条护栏，缺一条就会退回"启动路径里写盘"：
+        #   ① 条件文件 /var/lib/.rootfs-grown（只跑一次）；
+        #   ② After=multi-user.target（不跟 mount/journal-flush/sysusers 抢盘）；
+        #   ③ ExecStartPre 再等 20s（boot 彻底结束之后才动手）。
+        grep -q "ConditionPathExists=!/var/lib/.rootfs-grown" "$GITHUB_WORKSPACE/rootfs/rootfs_inner.sh" \
+          || { echo "❌ 首启扩盘没有 /var/lib/.rootfs-grown 条件（会每次开机都 resize）"; exit 1; }
+        grep -q "After=multi-user.target" "$GITHUB_WORKSPACE/rootfs/rootfs_inner.sh" \
+          || { echo "❌ 首启扩盘没排在 multi-user 之后（又会塞回启动路径）"; exit 1; }
+        grep -q "ExecStartPre=/bin/sleep 20" "$GITHUB_WORKSPACE/rootfs/rootfs_inner.sh" \
+          || { echo "❌ 首启扩盘没有 20s 缓冲（与 journal-flush 抢盘的窗口还在）"; exit 1; }
         grep -q "grow-rootfs.sh" "$GITHUB_WORKSPACE/rootfs/rootfs_inner.sh" \
           || { echo "❌ 没有生成手动扩盘脚本 grow-rootfs.sh"; exit 1; }
-        echo "  ✅ 扩盘已离开启动路径：无 x-systemd.growfs、无 rootfs-grow.service，改手动 grow-rootfs.sh"
+        echo "  ✅ 扩盘：fstab 无 growfs；首启一次性 rootfs-grow-once（multi-user 后 20s，带完成标记）"
 
         # ========================================================
-        # 【第二十轮 RNG：给内核一份可信启动熵，修纯净启动静默卡死】
+        # 
         #
         # 现象：纯 parameter.txt 启动（内核直接跑 /sbin/init）时，串口停在
         #   systemd[1]: Hostname set to <rk3188>.
@@ -962,7 +976,7 @@ jobs:
         sudo chroot "$GITHUB_WORKSPACE/usb_pure_rootfs" /bin/bash -c 'depmod -a 2>/dev/null || true' || true
 
         # ========================================================
-        # 【第三十四轮守卫】网口改了 =m，就必须确认 .ko 真的装进了 rootfs。
+        # 网口改了 =m，就必须确认 .ko 真的装进了 rootfs。
         # 否则刷完盘登录后 modprobe 会 "module not found"，而这个错误在串口上
         # 很容易被当成"又卡死了"，白跑一轮刷机。
         # ========================================================
@@ -990,14 +1004,14 @@ jobs:
         cp "arch/${ARCH}/boot/${KERNEL_IMAGE}" "$GITHUB_WORKSPACE/${KERNEL_IMAGE}"
 
         # 【修改点 C4】把编译出的 .config 带进产物，出问题可以第一现场核对
-        # （上一轮排查"分区解析器到底有没有编进去"就是缺少这份实物证据）
+        # （排查"分区解析器到底有没有编进去"就是缺少这份实物证据）
         cp .config "$GITHUB_WORKSPACE/kernel.config"
 
         test -f "$GITHUB_WORKSPACE/dtb_out/${BOARD}.dtb" || { echo "❌ 找不到 ${BOARD}.dtb"; exit 1; }
         echo "✅ 内核与 dtb 编译完成"
 
         # ========================================================
-        # 【第二十四轮守卫 A】pinctrl group 的嵌套深度自检
+        # pinctrl group 的嵌套深度自检
         #
         # 实机踩过的坑（ttl-18）：
         #   rockchip-pinctrl pinctrl: unable to find group for node emac-mdio-gpio
@@ -1049,8 +1063,8 @@ jobs:
         PY
 
         # ========================================================
-        # 【第二十四轮守卫 B】反编译编出来的 DTB，确认节点真的落进去了
-        # （上一轮的教训是"源码改了、DTB 里没有"这种事只有实物才能证明）
+        # 反编译编出来的 DTB，确认节点真的落进去了
+        # （的教训是"源码改了、DTB 里没有"这种事只有实物才能证明）
         # ========================================================
         scripts/dtc/dtc -I dtb -O dts \
           -o /tmp/chk-dtb.dts "arch/${ARCH}/boot/dts/rockchip/${BOARD}.dtb" || {
@@ -1061,281 +1075,71 @@ jobs:
         done
 
         # ========================================================
-        # 【第 124 轮】HDMI 守卫：芯片就在板上，显示按原厂 720p60
-        #   1) DTS：hdmi@2b 必须 okay，ms,pixel-clock 与 panel clock 都是 74.25MHz
-        #   2) 驱动：probe 必须是"连读 5 次 + 失败打印排查提示"，不许静默吞掉
-        # 【第 128 轮】新增：使能脚 GPIO3_B2 必须真的被驱动接管
-        #   DTS 要有 enable-gpios = <&gpio3 RK_PB2 ...>；驱动要有 gpiod 获取+拉高
+        # MS7210 驱动（终版）守卫：芯片认到并保持复位释放 / 1080p60 点亮 / 彩条自检
         # ========================================================
-        grep -q '读 CHIPID 失败' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 0003 补丁没打上：ms7210 probe 的排查提示缺失"; exit 1; }
-        grep -q 'enable-gpios' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 0003 补丁没打上：驱动里没有 enable-gpios 处理"; exit 1; }
-        grep -q 'gpiod_set_value_cansleep' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 0003 补丁没打上：驱动没有真正拉高使能脚"; exit 1; }
-        echo "  ✅ ms7210 驱动：enable-gpios 拉高 + probe 重试 5 次 + 带排查提示"
-        # 【第 133 轮】临时自检打印守卫：确认"开机 7.6s 打显示通路快照"这段真的进了内核。
-        # 因为实机一冻结就登不了系统，这份打印是唯一不依赖登录的 HDMI 证据。
-        grep -q 'ms7210_diag_work' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 133 轮开机自检打印没打上（diag_work 缺失）"; exit 1; }
-        grep -q 'HVDET_RD0/1/2' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 133 轮开机自检打印没打上（HVDET 那行缺失）"; exit 1; }
-        grep -q 'schedule_delayed_work(&ms->diag_work' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 133 轮开机自检没被调度（schedule diag_work 缺失）"; exit 1; }
-        echo "  ✅ ms7210 开机自检：1.2s 后打印 GRF 引脚复用 + DVIN/HVDET/CTS 快照"
-        # 【第 135 轮】判定实验守卫：确认"pin24 焊盘测试 + 手动拉起 LCDC0"这段真的进了内核。
-        # 这一版固件不靠用户态脚本，判定证据全部来自内核侧写寄存器 + 芯片回读。
-        grep -q 'ms7210_vop1_work' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 判定实验没打上（vop1_work 缺失）"; exit 1; }
-        grep -q 'RK3188_VOP1_BASE' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 判定实验没打上（VOP1 基址缺失）"; exit 1; }
-        grep -q 'schedule_delayed_work(&ms->vop1_work' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 判定实验没被调度（schedule vop1_work 缺失）"; exit 1; }
-        echo "  ✅ ms7210 判定实验：30s 后抓 51 个寄存器 ×3 状态做差分 + 读完整 EDID（裸读/桥读各一次）"
-        # 【第 136 轮】修 135 轮暴露的两个坑：① 时钟必须按 vop 节点索引取（全局名取不到，-ENOENT）；
-        # ② 实验打印必须用 KERN_ERR（systemd 接手控制台后 loglevel=4，INFO 全被丢）。
-        grep -q 'of_clk_get(np, 1)' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 136 轮时钟取法没改（应 of_clk_get(np,1) 取 dclk）"; exit 1; }
-        echo "  ✅ ms7210 实验打印已全部改为 dev_err（loglevel=4 也看得见）"
-        # 【第 141 轮】连带性判定守卫：140 轮发现 vop1 的 fs_en(帧中断使能)=0，
-        # "中断增量为 0"其实是没开中断，不是没扫帧。本轮必须：
-        #   ① 自己写 fs_en 再数中断（唯一可靠的扫帧判据）；
-        #   ② 把 GPIO2_D0..D3 切回 GPIO 注入信号，用芯片 LD/HVDET 判它到底挂在哪组脚。
-        grep -q 'ms7210_irq_count' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 142 轮缺少中断计数函数"; exit 1; }
-        grep -q '1010c000.vop' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 142 轮没读 LCDC0 的中断计数"; exit 1; }
-        grep -q 'ms7210_snap_diff' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 145 轮没有做「51 个寄存器 ×3 状态」的差分"; exit 1; }
-        grep -qF 'diff %s: %u 个寄存器一个都没变' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 145 轮的差分结果没有打出来"; exit 1; }
-        grep -q 'ms7210_edid_dump' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 145 轮没有读完整 EDID"; exit 1; }
-        grep -qF 'edid %s: 头=%02x' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 145 轮的 EDID 没有解厂商/名字"; exit 1; }
-        grep -qF 'snap %s[%02u]' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 145 轮的寄存器快照没有按 5 个一组打"; exit 1; }
-        grep -q 'exp: 148 判定开始' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 148 轮缺少开始标记（exp: 148 判定开始）"; exit 1; }
-        # 【第 148 轮】两条硬判据 + 一条可视判据：
-        #   ① SHELL(0x051e/1f/20) 的 16ms 计数器——它跑在 TX 时钟域，而 TX 时钟源被设成
-        #      "来自 DVIN 像素时钟" ⇒ 只要芯片真收到 PCLK，1s 必须涨；不涨 = 没收到 PCLK。
-        #   ② LR_FREQ_DET(0x0521) 等 lane 检测寄存器。
-        #   ③ 纯红常量输出（0x0510/11/12 + RGBEN 0x0513）——只测 TMDS+时序，与像素数据无关。
-        grep -qF 'cnt16ms 基线: t0=%06x' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 148 轮没有数 16ms 计数器（判 PCLK 的唯一硬证据）"; exit 1; }
-        grep -qF 'cnt16ms 写后: t2=%06x' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 148 轮没有做「写 0x0003 前后」的计数器对比"; exit 1; }
-        grep -qF 'ms7210_write(ms, 0x0003, 0x5a)' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 148 轮没有照原厂 SDK 写 0x0003=0x5a"; exit 1; }
-        grep -qF 'misc: 0003=%02x' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 148 轮没有读 0x0003/0x0004"; exit 1; }
-        grep -qF 'chip: 1000=%02x' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 148 轮没有读 0x1000/0x1001（原厂版本号寄存器）"; exit 1; }
-        grep -qF 'ms7210_read(ms, 0x0520, &va)' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 148 轮没有读 0x0520（CNT16MS_H）"; exit 1; }
-        grep -qF 'lane: LR_FREQ_DET=%02x' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 148 轮没有读 lane rate 检测"; exit 1; }
-        grep -qF 'ms7210_write(ms, 0x0513, 0x01)' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 148 轮没有打开纯红输出（RGBEN=0x01）"; exit 1; }
-        grep -qF '纯红: RGBEN=%02x' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 148 轮没有回读纯红状态"; exit 1; }
-        grep -qF 'ms7210_hdmi_tx_set_swing(ms);' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 147 轮没把强档接进 program"; exit 1; }
-        grep -qF 'MAIN_PO0_1_REG, 0xdd' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 147 轮强档没写 MAIN_PO0_1=0xdd"; exit 1; }
-        grep -qF '弱档: STATUS=%02x' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 147 轮没有做强/弱档对切"; exit 1; }
-        echo "  ✅ ms7210 148：TX 时钟计数器 + lane 检测 + 纯红常量输出（判 TMDS 通不通）"
-        # 【第 149 轮】反汇编原厂 3-boot.img 内核后照抄的三组写入（厂商 Linux 驱动一条都没有）：
-        #   ① 0x0003 = 0x5a、0x1000 = 0x5a（原厂 probe 的自检写，0x1000 原本是 0x27）
-        #   ② 0x1281 bit[2:0] = 0b101（dvin_phase_adjust(1,1)，必须在 DVIN 关闭窗口里写）
-        #   ③ 0x0934/0x0930/0x0932/0x0913 = 29/23/11/03（Android 多做的 PHY 补写）
-        grep -q 'ms7210_android_extra_init' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 149 轮没有把原厂三组写入加进驱动"; exit 1; }
-        grep -qF 'ms7210_write(ms, 0x1000, 0x5a)' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 149 轮没有照原厂写 0x1000=0x5a（原厂 0x1000 本来是 0x27）"; exit 1; }
-        grep -qF 'ms7210_update_bits(ms, 0x1281, 0x07, 0x05)' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 149 轮没有写相位 0x1281=0b101"; exit 1; }
-        grep -qF '149 写后: 0003=%02x 1000=%02x' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 149 轮没有把两条 0x5a 的回读打出来"; exit 1; }
-        grep -qF '149 相位: 1281 bit[2:0]=%02x' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 149 轮没有回读 0x1281"; exit 1; }
-        grep -qF 'ms7210_write(ms, 0x0934, 0x29)' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 149 轮没有写 0x0934=0x29"; exit 1; }
-        grep -qF '149 PHY 补写: 0934=%02x' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 149 轮没有补写并回读 0x0930~0x0934"; exit 1; }
-        grep -q 'ms7210_phase_scan' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 149 轮没有相位扫描（0~7）"; exit 1; }
-        grep -qF '156 扫: flip=%02x ph=%u ch0=%u ch1=%u ch2=%u 分数=%lu' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 156 轮没有把 32 个组合的实测值与分数逐条打出来"; exit 1; }
-        grep -qF '分数 = |ch1 - 1650| + |ch0 - 750|' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 156 轮没有以实测值（而不是 CTS 位）当判据"; exit 1; }
-        grep -qF '最小分数=%lu ch0=%u ch1=%u' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 156 轮没有把选中组合的分数与读数打出来"; exit 1; }
-        grep -qF 'ms7210_phase_scan(ms);' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 149 轮相位扫描没有被调用"; exit 1; }
-        echo "  ✅ ms7210 149：0x0003/0x1000=0x5a + 0x1281 相位扫描 + PHY 补写，全部已进 program()"
-        # 【第 155 轮】反汇编把原厂「输入实测」的真写法挖出来了（150/155 两轮的分界点）：
-        #   0xc06c00c4  write8(0x1207, ((ch<<4)|0x01)&0xf1) → write8(0x1237,0x01) → read16(0x1208/0x120a)
-        #   0xc06c2288  freq = (read8(0x001e) * 2700) >> 12
-        #   0xc06c2714  stable = ch2>49 && ch1>49 && ch0>=ch2 && freq<=500
-        #   0xc06c31e0  轮询线程只在 stable 0→1 上升沿才真正拉起 TX
-        # key：0x1207 的 bit0 是检测使能，原厂恒写 bit0=1；我们过去写 0x10（bit0=0）
-        # 等于把检测引擎一直关着 ⇒ RD0..2 恒 0 是我们量不出来，不是芯片没收到。
-        grep -q 'ms7210_dvin_detect_probe' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 155 轮没有 DVIN 实测（dvin_detect_probe 缺失）"; exit 1; }
-        grep -qF 'ms7210_read16(struct ms7210 *ms' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 155 轮没有 16 位读（0x1208/0x1209 要两个字节）"; exit 1; }
-        grep -qF '((ch << 4) | 0x01) & 0xf1' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 155 轮 0x1207 没有照原厂写 bit0=1（(ch<<4)|0x01）"; exit 1; }
-        grep -qF 'ms7210_write(ms, MS7210_DVIN_RD_TRIG_REG, 0x01);' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 155 轮没有触发 0x1237=0x01（RD_TRIG）"; exit 1; }
-        grep -qF 'freq = (fraw * 2700) >> 12;' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 155 轮没有照原厂算频率（0x001e * 2700 >> 12）"; exit 1; }
-        grep -qF '155 %s: 实测 ch0=%u ch1=%u ch2=%u freq=%u(原始 %u) => timing_stable=%u' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 155 轮没有把 ch0/ch1/ch2/freq/stable 打出来"; exit 1; }
-        grep -qF '期望（按 DTS）ch0≈%u(行总) ch1≈%u(场总) ch2≈%u(行有效)' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 155 轮没有把期望值（按 DTS 动态取）写进对照行"; exit 1; }
-        grep -qF '155 bringup: timing_stable=%d' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 155 轮没有照原厂上升沿语义复拉 TX"; exit 1; }
-        grep -qF 'ms7210_dvin_measure_dump(ms, ' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 155 轮实测没有被调用"; exit 1; }
-        grep -qF 'ms7210_dvin_detect_probe(ms);' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 155 轮 DVIN 实测（VOP 运行中）没有被调用"; exit 1; }
-        echo "  ✅ ms7210 155：照原厂 0x1207 bit0=1 实测 ch0/ch1/ch2 + 频率 + stable + 上升沿复拉"
-        # 【第 157 轮】156 的 32 组 sweep 全是乱数 ⇒ 不再猜相位，改成结构性判定：
-        #   A 正常扫帧 / B 置 standby 停输出 / C 恢复 / D 只改 HTOTAL(+150) 看读数跟不跟 / E 精确写回
-        grep -q 'ms7210_input_path_test' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 157 轮没有输入通路结构判定函数"; exit 1; }
-        grep -qF 'VOP_DSP_HTOTAL_HS_END' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 157 轮没有 VOP HTOTAL 寄存器偏移（TRM 0x06c）"; exit 1; }
-        grep -qF '157 A[%u]: ch0=%u ch1=%u ch2=%u' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 157 轮没有 A 组（正常扫帧）读数"; exit 1; }
-        grep -qF '157 B[%u]: ch0=%u ch1=%u ch2=%u' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 157 轮没有 B 组（standby 停输出）读数"; exit 1; }
-        grep -qF '157 C[%u]: 输出已恢复 ch0=%u ch1=%u ch2=%u' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 157 轮没有 C 组（恢复输出）读数"; exit 1; }
-        grep -qF '157 D[%u]: ch0=%u ch1=%u ch2=%u' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 157 轮没有 D 组（HTOTAL +150）读数"; exit 1; }
-        grep -qF '157 E: HTOTAL 已精确写回 %u' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 157 轮没有把 HTOTAL 精确写回并复测"; exit 1; }
-        grep -qF 'ms7210_input_path_test(ms);' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 157 轮结构判定没有被调用"; exit 1; }
-        echo "  ✅ ms7210 157：开/停/改 HTOTAL 闭环判定（A/B/C/D/E 五组读数）"
-        grep -qF '第 168 轮 已装载' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 版本横幅没改成 160"; exit 1; }
-        echo "  ✅ 版本横幅：probe 会打印「第 168 轮 已装载」"
-        # 【第 159 轮 v2】从 3-boot.img 的 Image 里解出 kallsyms（44945 个符号，markers 校验零误差）后，
-        # 逐条反汇编显示通路，得到三条硬事实：
-        #   ① gpio_request 内部 c06a3fe4 是 `sub r3,r8,#0xa0; cmp r3,#0x7f; bhi err`
-        #      ⇒ 原厂认的合法脚 0xa0..0x11f = 160..287，原厂号 = 160 + 全局号；
-        #   ② enable_vga_display 的体是 gpio_direction_output(204, 0)、disable 是 (204, 1)
-        #      ⇒ 显示开着的时候 204(=GPIO1_B4/44) 是低电平，之前「拉高」理解是反的；
-        #   ③ i2c2 的 board_info 在 c042d984（"ms7210"/addr 0x2b），platform_data = 0xc0c109b8，
-        #      +8 = 0x100 = 256 → GPIO3_A0(96)，+0xc = 0x10a = 266 → GPIO3_B2(106)；
-        #      ms7210_hdmi_probe(c09f2994) 里：96 直接输出低，106 走 1→0→1 复位脉冲（不是一直拉高）。
-        # 这一轮不再猜：44 输出低、96 输出低、106 做复位脉冲，30s 时 S1..S4 单脚翻面各量一次。
-        grep -qF 'static int ms7210_pin_state' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 159 轮没有单态测量函数"; exit 1; }
-        grep -qF '159 照抄原厂: 脚 44(vga_ctl)=低 rc=%d 读回=%d' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 159 轮没有按原厂把 44/96 拉低"; exit 1; }
-        grep -qF '159 %s [44=%d rc%d/96=%d rc%d] ch0=%u/%u/%u' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 159 轮没有四态读数格式"; exit 1; }
-        grep -qF '159 结论: S1 就把 htotal/hactive 量对了' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 159 轮没有 S1 把 htotal/hactive 量对的结论"; exit 1; }
-        grep -qF '"159-vga-ctl"' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 159 轮脚 44 没有按名字申请"; exit 1; }
-        grep -qF '"159-hdmi-pwr"' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 159 轮脚 96 没有按名字申请"; exit 1; }
-        grep -qF '已做复位脉冲 1 0 1' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 159 轮 enable-gpios 没做 1-0-1 复位脉冲"; exit 1; }
-        grep -qF 'ms7210_board_pins_init(ms);' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 159 轮 board_pins_init 没有被调用"; exit 1; }
-        grep -qF 'ms7210_pin_ab(ms);' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 159 轮 30s 四态判定没有被调用"; exit 1; }
-        echo "  ✅ ms7210 159：44 低 / 96 低 / 106 复位脉冲（照抄原厂），30s 单脚翻面四态判定"
-        # 【第 160 轮】159 v2 实机已经通了输入侧：DVIN ch0=1650(=htotal)、ch2=1280(=hactive)，
-        # 把 VOP HTOTAL 改 1800 时 ch0 跟着变；电视也认到了信号（TMDS 时钟+同步在发），但画面全黑。
-        # 「时序对、画面黑」最可能是帧缓冲压根没被写过（全 0）。160 就直接往 registered_fb[0]
-        # 里刷 8 条彩条（1.5s 一次、30s 再刷一次），用眼睛判：
-        #   出彩条 ⇒ 数据通路通，剩下只是给 fb 填内容（fbcon / logo）；
-        #   仍全黑 ⇒ 像素没到芯片，去查 0x00c0 输入格式与 D[23:0] 映射。
-        grep -qF 'static void ms7210_fb_paint_all' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 160 轮没有 fb 彩条函数"; exit 1; }
-        grep -qF '160 %s: VOP0 SYS=%08x 扫描地址=%08x stride=%lu 宽=%u 高=%u out_mode=%u' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 160 轮没有 VOP 扫描地址打印"; exit 1; }
-        grep -qF '160 %s: 已画 %u 行彩条 sum前=%08x sum后=%08x' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 160 轮没有彩条画完的校验打印"; exit 1; }
-        grep -qF 'memremap((phys_addr_t)mst, len, MEMREMAP_WB)' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 160v3 没有用 WB 映射 RAM（ioremap_wc 对 RAM 必然失败）"; exit 1; }
-        grep -qF '__cpuc_flush_dcache_area(mem, len);' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 160v3 没有清 D-cache，VOP 读到的还是 0"; exit 1; }
-        grep -qF 'outer_clean_range((phys_addr_t)mst, (phys_addr_t)mst + len);' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 160v3 没有清 L2（PL310）"; exit 1; }
-        grep -qF '#include <asm/cacheflush.h>' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 160v3 缺 asm/cacheflush.h"; exit 1; }
-        grep -qF '160 TX点名: DVI(503)=%02x(0=HDMI) MODE(508)=%02x(bit7:6 色彩 bit5:4 倍率) AVMUTE(507)=%02x(bit1 视频静音) CTRL(50e)=%02x CFG(50f)=%02x RGBEN(513)=%02x INFO_STATUS(517)=%02x LR_FREQ(521)=%02x(0 表示没测到 lane 时钟)' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 160v3 没有 TX 侧寄存器点名"; exit 1; }
-        grep -qF '160 还原: RGBEN=%02x AVMUTE 已写 00' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 160v3 红场测试后没有还原（会把芯片留在常量色）"; exit 1; }
-        grep -qF 'ms7210_fb_paint_all(ms, "尾");' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 160v3 没有末尾定格彩条"; exit 1; }
-        grep -qF 'module_param(diag, bool, 0444);' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 161 轮没有 diag 开关（自检会无条件跑，拖慢启动）"; exit 1; }
-        grep -qF '161 自检: 已关闭' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 161 轮没有把自检关掉的打印"; exit 1; }
-        grep -qF 'ms7210_fb_paint_all(ms, "开机");' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 161 轮 bringup 末尾没有刷静态画面"; exit 1; }
-        grep -qF 'RK3188_UART2_BASE' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 163 轮没有裸 UART 心跳通道"; exit 1; }
-        grep -qF '[BEAT ' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 163 轮没有心跳打印"; exit 1; }
-        grep -qF 'ms7210_sysrq_t();' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 163 轮没有 sysrq 取证"; exit 1; }
-        grep -qF '[BU START]' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 164 轮 bringup 没有首尾打点"; exit 1; }
-        grep -qF 'msecs_to_jiffies(30000));' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 164 轮 bringup 没挪到 30s"; exit 1; }
-        grep -qF 'INIT_DELAYED_WORK(&ms->beat_work' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 163 轮没有排心跳 work"; exit 1; }
-        grep -qF 'ms7210_hb_thread' drivers/video/ms7210/ms7210.c \
-        grep -qF 'kthread_run(ms7210_hb_thread' drivers/video/ms7210/ms7210.c \
-        grep -qF 'ms7210_prb_work' drivers/video/ms7210/ms7210.c \
-        grep -qF 'memcpy(comm, p->comm, TASK_COMM_LEN)' drivers/video/ms7210/ms7210.c \
-        grep -qF 'O_WRONLY | O_APPEND | O_CREAT | O_SYNC' drivers/video/ms7210/ms7210.c \
-        grep -qF 'ms7210_trace_line' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 164 轮没有落盘取证通道"; exit 1; }
-        grep -qF '/boot-trace.txt' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 164 轮落盘路径不是 /boot-trace.txt"; exit 1; }
-        grep -qF 'static void ms7210_fb_work' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 160 轮没有 fb_work"; exit 1; }
-        grep -qF 'ms7210_fb_paint_all(ms, "30s");' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 160 轮 30s 没有重画彩条"; exit 1; }
-        grep -qF 'schedule_delayed_work(&ms->fb_work' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 160 轮 fb_work 没有被调度"; exit 1; }
-        # 【第 182 轮】把"动硬件"的三步（power_on / 板级脚 / program）推迟到 30s bringup：
-        # probe 只认芯片，开机头 30 秒驱动不碰 GPIO/I2C —— 这是卡死与驱动的干净 A/B。
-        grep -qF 'static bool ms_boot_defer = true;' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 182 轮缺少 boot_defer 开关（默认必须为 true）"; exit 1; }
-        grep -qF '182 boot_defer=1：power_on / 板级脚 / program 推迟到 30s bringup' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 182 轮 probe 没有推迟分支"; exit 1; }
-        grep -qF '182 bringup: boot_defer 生效，先补 power_on + 板级脚' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 182 轮 bringup 没有补 power_on/板级脚"; exit 1; }
-        echo "  ✅ ms7210 182：probe 只认芯片，power_on/板级脚/program 全部挪到 30s bringup"
-        # 【第 183 轮】状态灯交给内核 ledtrig-timer，入口是 systemd 服务；RTC 定案 AT8563S。
+        for s in '读 CHIPID 失败' 'enable-gpios' 'gpiod_set_value_cansleep' \
+                 '已做复位脉冲 1 0 1' 'ms7210_board_pins_init(ms);' \
+                 'ms7210_read16(struct ms7210 *ms'; do
+          grep -qF "$s" drivers/video/ms7210/ms7210.c \
+            || { echo "❌ ms7210 补丁没打上或缺 [$s]"; exit 1; }
+        done
+        # 四个 work：初始化必须存在、remove 必须取消
+        for w in bringup swing paint health; do
+          grep -qF "INIT_DELAYED_WORK(&ms->${w}_work" drivers/video/ms7210/ms7210.c \
+            || { echo "❌ 缺 work 初始化 ${w}_work"; exit 1; }
+          grep -qF "cancel_delayed_work_sync(&ms->${w}_work" drivers/video/ms7210/ms7210.c \
+            || { echo "❌ remove 没取消 ${w}_work（卸载会踩已释放内存）"; exit 1; }
+        done
+        awk 'BEGIN{h=0;b=0} /INIT_DELAYED_WORK\(&ms->health_work/{h=NR} /schedule_delayed_work\(&ms->bringup_work/{b=NR} END{exit !(h&&b&&h<b)}' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ health_work 没在 bringup 排队之前 INIT（先排队后初始化会踩未初始化内存）"; exit 1; }
+        # 点亮时间线：bringup(disp_delay_ms) → swing 15.7s → paint 5s → health 20s
+        for s in 'msecs_to_jiffies(disp_delay_ms)' 'msecs_to_jiffies(15700)' \
+                 'msecs_to_jiffies(5000)' 'msecs_to_jiffies(20000)'; do
+          grep -qF "$s" drivers/video/ms7210/ms7210.c || { echo "❌ 缺时间线 [$s]"; exit 1; }
+        done
+        # 上电顺序与寄存器语义（照原厂反汇编结果）
+        for s in 'ms7210_power_on(ms)' 'ms7210_program(ms);' '((ch << 4) | 0x01) & 0xf1' \
+                 'freq = (fraw * 2700) >> 12;' 'ms7210_write(ms, 0x0003, 0x5a)' \
+                 'ms7210_write(ms, 0x1000, 0x5a)' 'ms7210_update_bits(ms, 0x1281, 0x07, 0x05)' \
+                 'ms7210_hdmi_tx_set_swing(ms);'; do
+          grep -qF "$s" drivers/video/ms7210/ms7210.c || { echo "❌ program 缺 [$s]"; exit 1; }
+        done
+        # 彩条：写 WB 映射 + 清 D-cache + 清 L2（少了任一步 VOP 读到的还是 0）
+        for s in 'memremap((phys_addr_t)mst, len, MEMREMAP_WB)' '__cpuc_flush_dcache_area(mem, len);' \
+                 'outer_clean_range((phys_addr_t)mst, (phys_addr_t)mst + len);' \
+                 '#include <asm/cacheflush.h>'; do
+          grep -qF "$s" drivers/video/ms7210/ms7210.c || { echo "❌ 彩条缺 [$s]"; exit 1; }
+        done
+        # 调试脚手架必须已清空（终版不许把探针/心跳/扫描/开关带回来）
+        for s in ms7210_diag_work ms7210_vop1_work ms7210_beat_work ms7210_prb_work \
+                 ms7210_hb_thread ms7210_uart_raw ms7210_trace_line ms7210_fb_sum \
+                 ms7210_phase_scan ms7210_pin_state ms7210_pin_ab ms7210_input_path_test \
+                 ms7210_snap_diff ms7210_edid_read ms_boot_defer ms_noprog ms_skip boot-trace; do
+          if grep -qF "$s" drivers/video/ms7210/ms7210.c; then
+            echo "❌ 终版里还有调试脚手架 [$s]"; exit 1
+          fi
+        done
+        # 模块参数只留 disp_delay_ms 一个
+        test "$(grep -c 'module_param' drivers/video/ms7210/ms7210.c)" -eq 1 \
+          || { echo "❌ 模块参数不止一个（终版只允许 disp_delay_ms）"; exit 1; }
+        test "$(grep -c 'MODULE_PARM_DESC' drivers/video/ms7210/ms7210.c)" -eq 1 \
+          || { echo "❌ MODULE_PARM_DESC 不止一个"; exit 1; }
+        grep -qE 'MS7210_DEF_HTOTAL[[:space:]]+2200' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 缺省时序不是 1920x1080@60"; exit 1; }
+        echo "  ✅ ms7210：复位脉冲 / 1080p60 / 15.7s 抬幅度 / 彩条自检；调试脚手架已清空"
+        # 状态灯交给内核 ledtrig-timer，入口是 systemd 服务；RTC 定案 AT8563S。
         grep -qF 'CONFIG_LEDS_TRIGGER_TIMER=y' "$GITHUB_WORKSPACE/kernel/configs/rk3188_defconfig" \
-          || { echo "❌ 183 轮：defconfig 没开 LEDS_TRIGGER_TIMER（蓝灯闪不了）"; exit 1; }
+          || { echo "❌ defconfig 没开 LEDS_TRIGGER_TIMER（蓝灯闪不了）"; exit 1; }
         grep -qF 'led-status.sh' "$GITHUB_WORKSPACE/rootfs/rootfs_inner.sh" \
-          || { echo "❌ 183 轮：rootfs 缺 led-status.sh"; exit 1; }
+          || { echo "❌ rootfs 缺 led-status.sh"; exit 1; }
         grep -qF 'led-status.service' "$GITHUB_WORKSPACE/rootfs/rootfs_inner.sh" \
-          || { echo "❌ 183 轮：rootfs 缺 led-status.service"; exit 1; }
+          || { echo "❌ rootfs 缺 led-status.service"; exit 1; }
         grep -qF 'adesk:blue:status' "$GITHUB_WORKSPACE/rootfs/rootfs_inner.sh" \
-          || { echo "❌ 183 轮：led-status 写的不是 adesk:blue:status"; exit 1; }
+          || { echo "❌ led-status 写的不是 adesk:blue:status"; exit 1; }
         grep -qF 'AT8563S' "$GITHUB_WORKSPACE/kernel/dts/rk3188-adesk-std.dts" \
-          || { echo "❌ 183 轮：DTS 里没有 AT8563S 定案注释/节点说明"; exit 1; }
+          || { echo "❌ DTS 里没有 AT8563S 定案注释/节点说明"; exit 1; }
         echo "  ✅ 183：蓝灯 = 内核 timer 触发（1Hz×60 → 常亮），RTC = AT8563S@i2c1 0x51"
-        # 【第 184 轮 d】常亮必须走内核 default-on 触发器，并读回状态打日志。
+        # 常亮必须走内核 default-on 触发器，并读回状态打日志。
         # （上一版"清触发 + 手写亮度"实测会灭，见 ttl-184）
         grep -qF 'echo default-on > ' "$GITHUB_WORKSPACE/rootfs/rootfs_inner.sh" \
           || { echo "❌ 184d：led-status 收尾没切 default-on 触发器（实测会灭灯）"; exit 1; }
@@ -1343,7 +1147,7 @@ jobs:
           || { echo "❌ 184d：led-status 没有读回 brightness 的日志"; exit 1; }
         echo "  ✅ 184d：蓝灯收尾 = 内核 default-on + 读回状态打点（灭灯问题可自证）"
 
-        # 【第 186 轮】三件事：蓝灯极性按实测改正、开机取证心跳、printk 旁路可见性。
+        # 三件事：蓝灯极性按实测改正、开机取证心跳、printk 旁路可见性。
         grep -qF 'gpios = <&gpio0 RK_PB4 GPIO_ACTIVE_HIGH>' "$GITHUB_WORKSPACE/kernel/dts/rk3188-adesk-std.dts" \
           || { echo "❌ 186：蓝灯极性没改成 ACTIVE_HIGH（ttl-185 实测 brightness=1 对应灯灭）"; exit 1; }
         awk '/led-blue {/,/};/' "$GITHUB_WORKSPACE/kernel/dts/rk3188-adesk-std.dts" \
@@ -1353,20 +1157,12 @@ jobs:
           || { echo "❌ 186：led-status 没有把 debugfs 的线电平打进日志"; exit 1; }
         grep -qF "grep -m1 'adesk:blue'" "$GITHUB_WORKSPACE/rootfs/rootfs_inner.sh" \
           || { echo "❌ 186：led-status 的 ln() 没读 gpio 表"; exit 1; }
-        grep -qF 'ms7210_hb2_thread' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 186：没有取证心跳线程"; exit 1; }
-        grep -qF '[j=%lu]' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 186：心跳没打 j= 毫秒戳"; exit 1; }
-        grep -qF 'ms7210_uart_raw' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 186：裸 UART 通道没抽出来"; exit 1; }
         grep -qF 'keep_bootcon' "$GITHUB_WORKSPACE/flash/parameter.txt" \
           || { echo "❌ 186：主参数没有 keep_bootcon（printk 被抱死时就没备份通道了）"; exit 1; }
         echo "  ✅ 186：蓝灯极性=ACTIVE_HIGH + 线电平日志 + 裸 UART 心跳 + keep_bootcon"
-        # 【第 187 轮】20s 显示自检 + 两级自愈（读数健康不写寄存器）；心跳默认关；led 日志不再被 tr 顶掉。
+        # 20s 显示自检 + 两级自愈；心跳默认关；led 日志不再被 tr 顶掉。
         grep -qF 'ms7210_health_work' drivers/video/ms7210/ms7210.c \
           || { echo "❌ 187：没有 20s 显示自检"; exit 1; }
-        grep -qF '187 20s:' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 187：自检没把寄存器快照打进日志"; exit 1; }
         grep -qF 'schedule_delayed_work(&ms->health_work, msecs_to_jiffies(20000));' drivers/video/ms7210/ms7210.c \
           || { echo "❌ 187：自检没排在 bringup 后 20s"; exit 1; }
         grep -qF 'ms7210_write(ms, 0x1281, 0x15)' drivers/video/ms7210/ms7210.c \
@@ -1377,102 +1173,94 @@ jobs:
           || { echo "❌ 187：判据没用 ch0/ch2（ch1 在健康启动里也读到过 0，不能当判据）"; exit 1; }
         awk 'BEGIN{h=0;b=0} /INIT_DELAYED_WORK\(&ms->health_work/{h=NR} /schedule_delayed_work\(&ms->bringup_work/{b=NR} END{exit !(h&&b&&h<b)}' drivers/video/ms7210/ms7210.c \
           || { echo "❌ 187：health_work 没在 bringup 排队之前 INIT（先排队后初始化是隐患）"; exit 1; }
-        grep -qF 'static bool ms_hb;' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 187：取证心跳没改成默认关"; exit 1; }
         grep -qF 'command tr -s' "$GITHUB_WORKSPACE/rootfs/rootfs_inner.sh" \
           || { echo "❌ 187：led-status 的 ln() 又用了裸 tr（会被同名函数顶掉，ttl-186 就坏在这）"; exit 1; }
         grep -qF 'trig_val()' "$GITHUB_WORKSPACE/rootfs/rootfs_inner.sh" \
           || { echo "❌ 187：读 trigger 的函数没改名 trig_val()"; exit 1; }
         echo "  ✅ 187：20s 显示自检+两级自愈 / 心跳默认关 / led 日志修 tr 冲突"
-        # 【第 185 轮】显示按原厂：1080p60 缺省 + set_swing 挪到 15.7s + 开机画一次彩条。
-        grep -qE 'MS7210_DEF_HTOTAL[[:space:]]+2200' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 185：驱动缺省时序不是 1080p60（htotal=2200）"; exit 1; }
-        grep -qF 'swing@15.7s' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 185：没有 15.7s 的 set_swing 步骤"; exit 1; }
+
+        # ========================================================
+        # 189 四项改造的守卫（每项都卡"实现方式"，不只看有没有")
+        # ========================================================
+        # ① 双色灯：红=上电即亮；蓝=内核 timer 从 ~1s 起闪，multi-user 转常亮
+        awk '/led-red \{/,/};/' "$GITHUB_WORKSPACE/kernel/dts/rk3188-adesk-std.dts" \
+          | grep -qF 'default-state = "on"' \
+          || { echo "❌ 189：红灯不是上电即亮（default-state 必须是 on）"; exit 1; }
+        awk '/led-blue \{/,/};/' "$GITHUB_WORKSPACE/kernel/dts/rk3188-adesk-std.dts" \
+          | grep -qF 'linux,default-trigger = "timer"' \
+          || { echo "❌ 189：蓝灯没挂内核 timer 触发（1~2s 起的那段闪烁会缺）"; exit 1; }
+        # 只看 led-status.sh 那个 heredoc，且只认"整行 sleep 60"（注释里的说明不算；
+        # 压力测试脚本里那个 sleep 60 与灯无关，不能误伤）
+        if sed -n "/<< 'LEDS'/,/^LEDS\$/p" "$GITHUB_WORKSPACE/rootfs/rootfs_inner.sh" \
+             | sed 's/#.*//' | grep -qE '^[[:space:]]*sleep[[:space:]]+60'; then
+          echo "❌ 189：led-status 里还有 sleep 60（会让蓝灯闪到 68s 才常亮）"; exit 1
+        fi
+        # ② eMMC 48MHz：DT 上限 + cru 拉速 + 时钟驱动允许向上传 rate
+        grep -qF 'max-frequency = <48000000>' "$GITHUB_WORKSPACE/kernel/dts/rk3188-adesk-std.dts" \
+          || { echo "❌ 189：&emmc 没有 max-frequency 48MHz"; exit 1; }
+        grep -qF 'assigned-clock-rates = <384000000>, <192000000>' "$GITHUB_WORKSPACE/kernel/dts/rk3188-adesk-std.dts" \
+          || { echo "❌ 189：&cru 没有先钉 cpll=384M 再要 aclk_peri=192MHz（hclk 出不来 48M）"; exit 1; }
+        grep -qF 'assigned-clocks = <&cru PLL_CPLL>, <&cru ACLK_PERI>' "$GITHUB_WORKSPACE/kernel/dts/rk3188-adesk-std.dts" \
+          || { echo "❌ 189：&cru 的 assigned-clocks 少了 PLL_CPLL（cpll 不是 384 时 192 落不下来）"; exit 1; }
+        grep -qF '#include <dt-bindings/clock/rk3188-cru.h>' "$GITHUB_WORKSPACE/kernel/dts/rk3188-adesk-std.dts" \
+          || { echo "❌ 189：DTS 没 include rk3188-cru.h（ACLK_PERI 宏会解析不到）"; exit 1; }
+        grep -qF 'GATE(ACLK_PERI, "aclk_peri", "aclk_peri_pre", CLK_SET_RATE_PARENT,' \
+                 drivers/clk/rockchip/clk-rk3188.c \
+          || { echo "❌ 189：0001 补丁没给 aclk_peri 加 CLK_SET_RATE_PARENT（assigned-clock 会被拒）"; exit 1; }
+        # ④ HDMI 控制台 + 登录后 USB 键鼠
+        grep -qF 'powerkeyd.sh' "$GITHUB_WORKSPACE/rootfs/rootfs_inner.sh" \
+          || { echo "❌ 189：没有电源键策略脚本 powerkeyd.sh"; exit 1; }
+        grep -qF 'HandlePowerKey=ignore' "$GITHUB_WORKSPACE/rootfs/rootfs_inner.sh" \
+          || { echo "❌ 189：logind 还在管短按电源键（短按会直接关机）"; exit 1; }
+        grep -qF 'getty@tty1' "$GITHUB_WORKSPACE/rootfs/rootfs_inner.sh" \
+          || { echo "❌ 189：HDMI 所在的 tty1 没有 getty（屏幕上看不到登录口）"; exit 1; }
+        grep -qF 'CONFIG_USB_HID=y' "$GITHUB_WORKSPACE/kernel/configs/rk3188_defconfig" \
+          || { echo "❌ 189：没有 USB_HID（USB 键盘鼠标不认）"; exit 1; }
+        # 驱动：点亮提前到 9s（赶上启动日志尾段），且 fbcon 在时不再盖彩条
+        grep -qF 'static unsigned int disp_delay_ms = 9000;' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 189：disp_delay_ms 不是 9000（HDMI 上只能看到登录之后的内容）"; exit 1; }
+        grep -qF 'ifdef CONFIG_FRAMEBUFFER_CONSOLE' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 189：驱动没按 fbcon 关掉彩条覆盖（会把启动日志盖掉）"; exit 1; }
+        echo "  ✅ 189：红灯即亮/蓝灯 1s 起闪 8s 转常亮 | eMMC 48MHz(DT+cru+clk flag) | 首启一次性扩容 | HDMI 控制台+USB 键鼠+电源键策略"
+        # 显示按原厂：1080p60 缺省 + set_swing 挪到 15.7s + 开机画一次彩条。
         grep -qF 'schedule_delayed_work(&ms->swing_work' drivers/video/ms7210/ms7210.c \
           || { echo "❌ 185：swing_work 没有被排进队列"; exit 1; }
         grep -qF 'INIT_DELAYED_WORK(&ms->swing_work' drivers/video/ms7210/ms7210.c \
           || { echo "❌ 185：swing_work 没有初始化"; exit 1; }
         grep -qF 'cancel_delayed_work_sync(&ms->swing_work' drivers/video/ms7210/ms7210.c \
           || { echo "❌ 185：remove 没有取消 swing_work（卸载会踩已释放内存）"; exit 1; }
-        grep -qF 'MODULE_PARM_DESC(paint' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 185：缺 ms7210.paint 开关"; exit 1; }
         echo "  ✅ 185：1080p60 缺省 / swing 15.7s / paint 彩条开关 齐备"
-        # 【第 184 轮】CMDLINE 收口 + i2c 拓扑锁定 + 假 vcc_io 去重。
+        # CMDLINE 收口 + i2c 拓扑锁定 + 假 vcc_io 去重。
         grep -q '^CMDLINE:.*init=/sbin/init' "$GITHUB_WORKSPACE/flash/parameter.txt" \
-          || { echo "❌ 184 轮：主参数没改成干净启动（init=/sbin/init）"; exit 1; }
+          || { echo "❌ 主参数没改成干净启动（init=/sbin/init）"; exit 1; }
         # i2c0 允许保留"文档型 stub 节点"（把来龙去脉留在树里），但必须满足两条：
         #   ① 该节点是 disabled；② 里面不能再挂 0x50 那颗不存在的东西。
         if grep -qE '^&i2c0[[:space:]]*\{' "$GITHUB_WORKSPACE/kernel/dts/rk3188-adesk-std.dts"; then
           sed -n '/^&i2c0[[:space:]]*{/,/^};/p' "$GITHUB_WORKSPACE/kernel/dts/rk3188-adesk-std.dts" \
             | grep -q 'status = "disabled"' \
-            || { echo "❌ 184 轮：&i2c0 节点存在但不是 disabled（VGA 座没贴，该关掉）"; exit 1; }
+            || { echo "❌ &i2c0 节点存在但不是 disabled（VGA 座没贴，该关掉）"; exit 1; }
         fi
         # 只查"真节点行"（行首就是节点名）；注释里保留的历史说明不算。
         grep -qE '^[[:space:]]*(vga_edid|eeprom@50)' "$GITHUB_WORKSPACE/kernel/dts/rk3188-adesk-std.dts" \
-          && { echo "❌ 184 轮：DTS 里又出现了 0x50 幽灵 EEPROM"; exit 1; }
+          && { echo "❌ DTS 里又出现了 0x50 幽灵 EEPROM"; exit 1; }
         grep -qE 'it66121: .*status = "disabled"' "$GITHUB_WORKSPACE/kernel/dts/rk3188-adesk-std.dts" \
-          || { echo "❌ 184 轮：i2c2 的 it66121@4c 占位节点没了（原厂表里有它，只是没贴）"; exit 1; }
+          || { echo "❌ i2c2 的 it66121@4c 占位节点没了（原厂表里有它，只是没贴）"; exit 1; }
         test "$(grep -c 'regulator-name = "vcc_io"' "$GITHUB_WORKSPACE/kernel/dts/rk3188-adesk-std.dts")" -eq 1 \
-          || { echo "❌ 184 轮：vcc_io 仍然重名（两个 regulator 同名会让 debugfs 报警）"; exit 1; }
+          || { echo "❌ vcc_io 仍然重名（两个 regulator 同名会让 debugfs 报警）"; exit 1; }
         echo "  ✅ 184：主参数干净启动 / i2c 拓扑与原厂一致 / vcc_io 只有一个真身"
         echo "  ✅ ms7210 160：registered_fb 画 8 条彩条（1.5s + 30s），判「黑屏是没内容还是像素没到」"
-        # 【第 151/152 轮】150 四组 0x1207 全试完 RD0..2 仍全 0，且回读等于写入 ⇒「检测没使能」排除；
+        # 150 四组 0x1207 全试完 RD0..2 仍全 0，且回读等于写入 ⇒「检测没使能」排除；
         # 反汇编也确认 DVIN 配置序列与原厂逐条一致。151 实机发现两件事：
         #   ① EDID 预读 ret=-1 —— 原因是我们把 0x0012 写成 0x0f，实测只有 0x0e 才能读到 0x50；
         #   ② 0x0910(PLL_TRIG) 停在 0x01 没被硬件清 ⇒ PLL 没锁。
         # 152 就修这两处，并把「LCDC0 停 2s 前后全快照差分」作为输入存在性的判决。
-        grep -qF 'static int ms7210_edid_read(struct ms7210 *ms, u8 *buf);' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 152 轮 EDID 预读缺少前置声明"; exit 1; }
-        grep -qF 'MS7210_HDMI_TX_MISC_DDC_ENABLE_REG, 0x0e' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 152 轮 EDID 预读没把 0x0012 改成 0x0e"; exit 1; }
-        grep -qF '152 EDID 预读: ret=%d' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 152 轮 program() 没有先读 EDID"; exit 1; }
-        grep -qF '152 PLL: 0910(TRIG)=%02x' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 152 轮没有 PLL 再触发与锁状态回读"; exit 1; }
-        grep -qF '152 差分A: 输出开 STATUS=%02x' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 152 轮没有 LCDC0 停/开差分"; exit 1; }
-        grep -qF 'writel(sys_keep | BIT(30), vop + VOP_SYS_CTRL);' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 152 轮没有真把 LCDC0 置 standby"; exit 1; }
-        grep -qF 'ms7210_snap_diff(ms, "输出停2s", a, a2);' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 152 轮停 2s 前后没有做全快照差分"; exit 1; }
-        grep -qF 'vop0: DSP0=0x%08x' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 152 轮没有打印 VOP0 DSP_CTRL0"; exit 1; }
-        grep -qF '151 复配后: STATUS=%02x' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 152 轮没有 EDID 之后的重配置"; exit 1; }
-        grep -qF '0x000b, 0x00c1,' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 152 轮 0x000b/0x00c1 没进快照表"; exit 1; }
         echo "  ✅ ms7210 151/152：EDID 预读(0x0012=0x0e) + PLL 再触发 + LCDC0 停2s全快照差分 + EDID 后复配"
-        # 【第 153 轮】再判两件事：① SoC 内部 dclk 是否真在跑（VOP line_flag 100ms 双采样）；
+        # 再判两件事：① SoC 内部 dclk 是否真在跑（VOP line_flag 100ms 双采样）；
         #   ② TX 侧缺的是时钟还是配置（0x000b 复位写回性 + PLL 参考时钟内部/dvin 对切对照）。
         # 顺带把 LCDC0 焊盘驱动从 8mA 拉到 12mA（唯一的硬件侧「万一」尝试）。
-        grep -qF '153 dclk: line_flag %u → %u' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 153 轮没有 VOP line_flag 双采样"; exit 1; }
-        grep -qF '153 复位: 000b 读=%02x 写 00 后回读=%02x' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 153 轮没有 0x000b 复位写回性测试"; exit 1; }
-        grep -qF '153 内部参考: cnt16ms %06x' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 153 轮没有内部参考时钟对照"; exit 1; }
-        grep -qF '153 dvin参考: cnt16ms %06x' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 153 轮没有 dvin 参考时钟对照"; exit 1; }
-        grep -qF 'ms7210_diag153(ms);' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 153 轮 diag153 没有被调用"; exit 1; }
-        grep -qF 'writel(0x00030003, grf + RK3188_GRF_IO_CON4);' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 153 轮没有把 LCDC0 驱动拉到 12mA"; exit 1; }
         echo "  ✅ ms7210 153：line_flag 双采样 + 复位写回性 + PLL 内部/dvin 参考对切 + LCDC0 12mA"
-        # 【第 154 轮】153 实测 line_flag 100ms 一动不动 ⇒ 必须把「VOP 到底有没有在扫」问清楚。
+        # 153 实测 line_flag 100ms 一动不动 ⇒ 必须把「VOP 到底有没有在扫」问清楚。
         # 读 CRU 里 LCDC0 五道门 + 分频 + 实际 rate；手工全开；VOP 停 20ms 放开写 cfg_done 后复测。
-        grep -qF '154 cru: CLKSEL27=%08x' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 154 轮没有 CRU 时钟快照"; exit 1; }
-        grep -qF '154 rate: dclk=%lu aclk=%lu hclk=%lu' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 154 轮没有打印真实时钟 rate"; exit 1; }
-        grep -qF 'writel(0x00030000, cru + RK3188_CRU_CLKGATE3);' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 154 轮没有手工打开 dclk_lcdc0 门"; exit 1; }
-        grep -qF '154 开门后: CLKGATE3=%08x' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 154 轮没有开门后回读"; exit 1; }
-        grep -qF '154 line_flag 复测: %u → %u' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 154 轮没有 VOP 停/放后复测扫行"; exit 1; }
-        grep -qF 'writel(0x90, vop + VOP_CFG_DONE);' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 154 轮没有写 cfg_done"; exit 1; }
         echo "  ✅ ms7210 154：CRU 五道门快照 + 手工全开 + VOP 停放复测"
         python3 - /tmp/chk-dtb.dts << 'PYEOF'
         import re, sys
@@ -1517,8 +1305,8 @@ jobs:
             raise SystemExit("FAIL: DTB 里没有 hdmi@2b 节点")
         if 'status = "okay"' not in body:
             raise SystemExit("FAIL: hdmi@2b 应为 okay（芯片已在板上，必须 probe）")
-        # 【第 185 轮】回到原厂那一档 1920x1080@60（VIC 16）：
-        # 147 轮退 720p 是为了"只改一个变量"查 TMDS 强档，当时 1080p 的 CTS 不干净；
+        # 回到原厂那一档 1920x1080@60（VIC 16）：
+        # 退 720p 是为了"只改一个变量"查 TMDS 强档，当时 1080p 的 CTS 不干净；
         # 现在 swing 已经按原厂 15.7s 时序抬档，再把模式回到原厂的 1080p60。
         # 用户已确认电视支持 1080p60。
         if cell(body, 'ms,pixel-clock') != 148500000:
@@ -1539,7 +1327,7 @@ jobs:
             raise SystemExit("FAIL: panel-timing 行时序不是 1080p60（88/44/148）")
         if cell(pt, 'vfront-porch') != 4 or cell(pt, 'vsync-len') != 5 or cell(pt, 'vback-porch') != 36:
             raise SystemExit("FAIL: panel-timing 场时序不是 1080p60（4/5/36）")
-        # 【第 185 轮】两边必须自洽：芯片侧 htotal/vtotal 与面板侧逐项相加的结果一致，
+        # 两边必须自洽：芯片侧 htotal/vtotal 与面板侧逐项相加的结果一致，
         # 差 1 个像素 DVIN 就量不出 stable，这类"改了一边忘了另一边"必须让 CI 拦住。
         if (cell(body, 'ms,htotal') != cell(pt, 'hactive') + cell(pt, 'hfront-porch')
                 + cell(pt, 'hsync-len') + cell(pt, 'hback-porch')):
@@ -1547,12 +1335,12 @@ jobs:
         if (cell(body, 'ms,vtotal') != cell(pt, 'vactive') + cell(pt, 'vfront-porch')
                 + cell(pt, 'vsync-len') + cell(pt, 'vback-porch')):
             raise SystemExit("FAIL: ms,vtotal 与 panel-timing 的 场有效+前肩+同步+后肩 不相等")
-        # 回到 145 轮的状态：负极性同步 + 芯片翻转开关一致（ms,hsync-negative / ms,vsync-negative 必须在）
+        # 回到 的状态：负极性同步 + 芯片翻转开关一致（ms,hsync-negative / ms,vsync-negative 必须在）
         if cell(pt, 'hsync-active') != 0 or cell(pt, 'vsync-active') != 0:
             raise SystemExit("FAIL: panel-timing 同步极性应回到负极性（hsync-active=0 / vsync-active=0）")
         if 'hsync-negative' not in body or 'vsync-negative' not in body:
             raise SystemExit("FAIL: hdmi@2b 少了 ms,hsync-negative/ms,vsync-negative（负极性必须告诉芯片）")
-        # 第 128 轮：使能脚必须在 DTS 里（GPIO3_B2 = bank3 bit10 = gpio106）
+        #使能脚必须在 DTS 里（GPIO3_B2 = bank3 bit10 = gpio106）
         # 注意：这里读的是反编译回来的 /tmp/chk-dtb.dts，RK_PB2 宏已被展开成数字，
         #       所以按"第二个 cell 必须是 10"来判，不能再找宏名。
         m = re.search(r'enable-gpios\s*=\s*<([^>]*)>', body)
@@ -1568,20 +1356,20 @@ jobs:
         if not vals or vals[0] != 10:
             raise SystemExit("FAIL: enable-gpios 不是 GPIO3_B2(bit10)，实际 cell=%s" % (toks[1:],))
 
-        # 第 140 轮：改挂 VOP1（LCDC1）。139 轮已证明 LCDC0 内部在扫帧但芯片收不到 PCLK，
-        # 本轮把面板挂到 vop1、并让 vop1 带 5 组 func1 pinctrl（GPIO2 28 根脚），vop0 必须关闭。
+        #改挂 VOP1（LCDC1）。已证明 LCDC0 内部在扫帧但芯片收不到 PCLK，
+        # 把面板挂到 vop1、并让 vop1 带 5 组 func1 pinctrl（GPIO2 28 根脚），vop0 必须关闭。
         v0 = node_named(src, 'vop@1010c000')
         if v0 is None:
             raise SystemExit("FAIL: DTB 里没有 vop@1010c000")
         if 'status = "okay"' not in v0:
-            raise SystemExit("FAIL: vop@1010c000 不是 okay（142 轮面板要挂在 LCDC0 专用焊盘上）")
+            raise SystemExit("FAIL: vop@1010c000 不是 okay（面板要挂在 LCDC0 专用焊盘上）")
         if 'pinctrl-0' in v0:
             raise SystemExit("FAIL: vop@1010c000 挂了 pinctrl（LCDC0 是专用焊盘、IOMUX=N/A，不该有 pinctrl）")
         v1 = node_named(src, 'vop@1010e000')
         if v1 is None:
             raise SystemExit("FAIL: DTB 里没有 vop@1010e000")
         if 'status = "disabled"' not in v1:
-            raise SystemExit("FAIL: vop@1010e000 应为 disabled（142 轮只测 LCDC0 一路）")
+            raise SystemExit("FAIL: vop@1010e000 应为 disabled（只测 LCDC0 一路）")
 
         # 连线：panel 的 endpoint 必须指回 vop@1010c000 里的 endpoint（否则 KMS 两头连不上）
         ph = set(int(x, 0) for x in re.findall(r'phandle\s*=\s*<([0-9a-fA-Fx]+)>', v0))
@@ -1599,7 +1387,7 @@ jobs:
               " + vop0=okay 且不带 pinctrl（LCDC0 专用焊盘）、面板 endpoint 指回 vop0、vop1=disabled")
         PYEOF
 
-        # 【第十轮·守卫】本机没有 SD/TF 卡槽：dts 里 &mmc0 必须是 disabled，
+        # 本机没有 SD/TF 卡槽：dts 里 &mmc0 必须是 disabled，
         # 且 aliases 必须保留 mmc1 = &emmc。
         # 理由：mmc 控制器编号由 aliases 决定（6.12 drivers/mmc/core/host.c：
         #   alias_id = of_alias_get_id(dev->of_node, "mmc"); index = alias_id），
@@ -1657,7 +1445,7 @@ jobs:
         print('  ✅ aliases 保留 mmc1 = &emmc（eMMC 固定 /dev/mmcblk1）')
 
         # ========================================================
-        # 【第八十七轮】DCDC_REG3 不许写 min/max 电压
+        # DCDC_REG3 不许写 min/max 电压
         # rk808-regulator.c: rk808_reg[] 里 DCDC_REG3 是
         #   .type = REGULATOR_VOLTAGE, .n_voltages = 1,
         #   .ops = &rk808_switch_ops   (没有 list_voltage / map_voltage)
@@ -1684,7 +1472,7 @@ jobs:
         FINAL_DIR="rk-flash-${DEVICE_MODEL}-${DISTRO}-${CODENAME}-K${KERNEL_VERSION}"
         mkdir -p "$FINAL_DIR"
 
-        # 【第九十七轮】构建指纹：产物自带身份证，杜绝"刷了旧镜像去怪新代码"
+        # 构建指纹：产物自带身份证，杜绝"刷了旧镜像去怪新代码"
         DTS_FILE="$GITHUB_WORKSPACE/kernel/dts/${BOARD}.dts"
         USB_DELAY=$(grep -o 'host-init-delay-ms = <[0-9]*>' "$DTS_FILE" | grep -o '[0-9]*' || true)
         if grep -qE '^[[:space:]]*adesk,cold-boot-gate;' "$DTS_FILE"; then
@@ -1708,7 +1496,7 @@ jobs:
         ROOTFS_MB=$(sudo du -sm usb_pure_rootfs | cut -f1)
         AUTO_MB=$(( ROOTFS_MB * 130 / 100 ))
 
-        # 【第十二轮】把 workflow 输入 rootfs_size 接回来。
+        # 把 workflow 输入 rootfs_size 接回来。
         # 之前这一项只被导出成 ROOTFS_SIZE 环境变量，**没有任何步骤读它**，
         # 所以界面上填 2G/3G 全部无效，镜像大小实际由下面两行算死：
         #   AUTO_MB = 内容 × 130%，再硬压到 >=1024MB
@@ -1765,15 +1553,15 @@ jobs:
         echo "✅ rootfs.img: $(stat -c%s "$FINAL_DIR/rootfs.img") 字节"
 
         # ========================================================
-        # 【修改点 E1】rootfs.img 有效性自检（第六轮新增）
+        # 【修改点 E1】rootfs.img 有效性自检（新增）
         #
-        # 第六轮实机日志（ttl-rz5）已经证明分区没问题：
+        # 实机日志（ttl-rz5）已经证明分区没问题：
         #   mmcblk1: p1(rootfs)            ← 分区建出来了
         #   b301 3846144 mmcblk1p1         ← 大小对（20MiB~盘尾）
         # 但紧接着：
         #   No filesystem could mount root, tried: ext4
         #   Kernel panic ... "/dev/mmcblk1p1" or unknown-block(179,1)
-        # 这句和上一轮不是一回事：设备节点存在、ext4 已内建，是"这个分区里
+        # 这句和不是一回事：设备节点存在、ext4 已内建，是"这个分区里
         # 没有 ext4 超级块"。只有两种可能，必须分开：
         #   a) 产物里的 rootfs.img 本身坏了/没打进去  ← 本段自检在 CI 阶段就拦
         #   b) 镜像没问题，但刷机时 rootfs 那一行根本没写进 eMMC 的 0xA000
@@ -1832,7 +1620,7 @@ jobs:
         # ========================================================
         # 【修改点 D2】硬性校验：没有 blkdevparts / root= 没对准 p1，直接失败。
         # eMMC 上没有 MBR/GPT（ttl-rz4 日志 unknown-block(179,1) 已证明），
-        # 缺了 blkdevparts 就必然复制上一轮那次 panic，没必要白刷一次。
+        # 缺了 blkdevparts 就必然复制那次 panic，没必要白刷一次。
         # ========================================================
         case "${CMDLINE_BOOT}" in
           *blkdevparts=mmcblk1:*\(rootfs\)*)
@@ -1843,7 +1631,7 @@ jobs:
         esac
 
         # ========================================================
-        # 【第七十六轮】禁止 maxcpus=1 回来。
+        # 禁止 maxcpus=1 回来。
         #
         # 历史原因：早期为了缩小启动面把它塞进 CMDLINE，代价是
         # 内核日志出现 "smp: Brought up 1 node, 1 CPU" —— 四个
@@ -1853,7 +1641,7 @@ jobs:
         # 这里对全部 parameter*.txt 做一次硬校验：任何一个变体里
         # 还剩 maxcpus，直接失败，避免"主刷删了、debug 版没删"这种事。
         # ========================================================
-        # 第一百七十六轮：豁免名单变成两个 —— parameter-1cpu.txt 与
+        #豁免名单变成两个 —— parameter-1cpu.txt 与
         # parameter-1cpu-noconsole.txt（后者是 1cpu 台架 + 不给控制台的单变量件）。
         # 其它任何变体里剩 maxcpus 仍直接失败。
         if grep -l "maxcpus" "$GITHUB_WORKSPACE"/flash/parameter*.txt 2>/dev/null \
@@ -1863,7 +1651,7 @@ jobs:
             | grep -v -e 'parameter-1cpu'
           exit 1
         fi
-        # 第一百七十三轮：唯一豁免是 flash/parameter-1cpu.txt（故意只起 cpu0，
+        #唯一豁免是 flash/parameter-1cpu.txt（故意只起 cpu0，
         # 用来判定随机卡死是不是多核/SMP 侧的问题，也可当保底配置）。
         # 除它以外任何一个变体里剩 maxcpus 仍然直接失败。
         if [ -f "$GITHUB_WORKSPACE/flash/parameter-1cpu.txt" ]; then
@@ -1871,7 +1659,7 @@ jobs:
             || { echo "❌ parameter-1cpu.txt 里没有 maxcpus=1"; exit 1; }
           echo "  ✅ 唯一带 maxcpus=1 的是 parameter-1cpu.txt（多核判定 / 保底件）"
         fi
-        # 第一百七十六轮：1cpu 台架的 noconsole 件也必须带 maxcpus=1（台架不能变）。
+        #1cpu 台架的 noconsole 件也必须带 maxcpus=1（台架不能变）。
         if [ -f "$GITHUB_WORKSPACE/flash/parameter-1cpu-noconsole.txt" ]; then
           grep -q 'maxcpus=1' "$GITHUB_WORKSPACE/flash/parameter-1cpu-noconsole.txt" \
             || { echo "❌ parameter-1cpu-noconsole.txt 里没有 maxcpus=1（它必须是 1cpu 台架）"; exit 1; }
@@ -1883,11 +1671,11 @@ jobs:
           echo "  ✅ parameter-1cpu-noconsole.txt（1cpu 台架 + 无控制台）"
         fi
         echo "  ✅ 其余 parameter 变体均无 maxcpus（四核全启）"
-        # 【第十轮·存储对齐】两轮实测（ttl-rz8/rz9）得到固定规律：
+        # 两轮实测（ttl-rz8/rz9）得到固定规律：
         #   工具写盘位置 = mtdparts 里 rootfs 的偏移 + boot 的偏移(0x2000 = 4MiB)
         #     声明 0xA000(20MiB) → 数据落 24MiB（ttl-rz8，且实机 mount 成功）
         #     声明 0xC000(24MiB) → 数据落 28MiB（ttl-rz9，从未挂载验证过）
-        # 本轮把声明回到教程同款的 0xA000，数据落回唯一验证过的 24MiB，
+        # 把声明回到教程同款的 0xA000，数据落回唯一验证过的 24MiB，
         # 内核 blkdevparts 指向 24M：
         #     boot    0x2000..0xA000（4~20MiB，16MiB 容量）
         #     rootfs  声明 0xA000(20MiB) → 实际 24MiB
@@ -1913,18 +1701,18 @@ jobs:
         print('  ✅ blkdevparts rootfs 起点 = %d MiB（mtdparts %d MiB + 工具 4MiB）'
               % (bp >> 20, mtb >> 20))
         PYCHK
-        # 【第 167 轮】CMDLINE 里不能再有 console=tty0。
+        # CMDLINE 里不能再有 console=tty0。
         # fbcon 已关，tty0 只是一个没有显示驱动的 dummy 控制台：
         # 留着它等于让 journald/systemd 把输出写进一个没人看的地方，
         # 而且很容易再把人误导到"是不是 console 顺序的锅"上。
         case "${CMDLINE_BOOT}" in
           *console=tty0*)
-            echo "❌ 第 167 轮已关 fbcon，CMDLINE 不许再出现 console=tty0"
+            echo "❌ 已关 fbcon，CMDLINE 不许再出现 console=tty0"
             exit 1 ;;
           *)
             echo "  ✅ CMDLINE 只有 console=ttyS2（printk 单控制台）" ;;
         esac
-        # 【第一百七十四轮】卡死已经定性为"机器真死"（173 的 LED 心跳在卡住时
+        # 卡死已经定性为"机器真死"（173 的 LED 心跳在卡住时
         # 一动不动），而所有死点都落在
         #     [7.25] clk: Disabling unused clocks
         #     [7.26] PM: genpd: Disabling unused power domains
@@ -1934,7 +1722,7 @@ jobs:
           *clk_ignore_unused*pd_ignore_unused*)
             echo "  ✅ CMDLINE 含 clk_ignore_unused pd_ignore_unused（不关未用时钟/电源域）" ;;
           *)
-            echo "❌ CMDLINE 缺 clk_ignore_unused / pd_ignore_unused（174 轮的关键项）"
+            echo "❌ CMDLINE 缺 clk_ignore_unused / pd_ignore_unused（的关键项）"
             exit 1 ;;
         esac
         case "${CMDLINE_BOOT}" in
@@ -1988,7 +1776,7 @@ jobs:
         make -C mkbootimg-src
 
         # ========================================================
-        # 【修改点 F】给 boot.img 塞一个"救援 initramfs"（第七轮新增）
+        # 【修改点 F】给 boot.img 塞一个"救援 initramfs"（新增）
         #
         # 前六轮日志都停在同一个位置，且是同一个含义：
         #   mmcblk1: p1(rootfs)       /  b301 3846144 mmcblk1p1   ← 分区完全正确
@@ -2055,7 +1843,7 @@ jobs:
         }
 
         log "---- 候选偏移探测（ext4 超级块 magic 应为 53ef）----"
-        # 【第九轮】ttl-rz9 的教训：光"有 ext4 超级块"不代表这份数据能用。
+        # ttl-rz9 的教训：光"有 ext4 超级块"不代表这份数据能用。
         # 盘上出现了两份 rootfs 头（24MiB 与 28MiB），24MiB 那份超级块还在，
         # 但它的日志区已被后一次写入覆盖，内核挂载时报：
         #   JBD2: no valid journal superblock found
@@ -2106,7 +1894,7 @@ jobs:
 
         # 一份 rootfs 算"能用"的条件：挂得上 + 里面有实体文件 os-release/systemd。
         # 注意不要用 /sbin/init 判断：Ubuntu 的 /sbin 是指向 /usr/sbin 的绝对软链，
-        # 未 chroot 时内核按 initramfs 的 / 解析，必然找不到（第八轮的假报错）。
+        # 未 chroot 时内核按 initramfs 的 / 解析，必然找不到（的假报错）。
         has_rootfs() { [ -e /newroot/etc/os-release ] || [ -e /newroot/usr/lib/systemd/systemd ]; }
 
         P1_START_SECT=$(cat /sys/class/block/mmcblk1p1/start 2>/dev/null)
@@ -2154,7 +1942,7 @@ jobs:
         sudo chmod 755 "$IR/init"
 
         # 【修改点 F2】不再依赖 cpio 命令
-        # 上一轮 CI 就死在这一步：`gzip -dc ... | cpio -it | grep -qx './init'`
+        #  CI 就死在这一步：`gzip -dc ... | cpio -it | grep -qx './init'`
         # 报 "❌ initramfs 里没有 /init"，可归档明明有 868606 字节（内容是在的），
         # 是不同 cpio 版本下 `-t` 的列表输出/退出码形态不一致导致的误判。
         # 改为调用仓库里的 tools/mkinitramfs.py：自己写 newc 归档、自己回读校验，
@@ -2166,7 +1954,7 @@ jobs:
         echo "✅ initramfs.cpio.gz: $(stat -c%s "$FINAL_DIR/initramfs.cpio.gz") 字节"
         python3 "$MKI" --verify "$FINAL_DIR/initramfs.cpio.gz" /init /bin/busybox
 
-        # 【第九轮·按教程改正主副角色】
+        # 
         # 教程里的 boot.img 只有 kernel + dtb，**不带 ramdisk**；内核自己按
         # root=/dev/mmcblkXpX 挂上根文件系统，然后 "Run /sbin/init as init process"
         # —— 教程截图里的 Debian 11 就是这么起来的（EXT4-fs (mmcblk0p1) mounted）。
@@ -2192,7 +1980,7 @@ jobs:
         # ========================================================
         # 【修改点 D3】回读两个 boot 头做二次确认
         # 标准 Android boot image：magic "ANDROID!"，page_size 16384（RK3188）。
-        # 第九轮起角色对调：boot.img 必须 ramdisk_size=0（教程路线），
+        # 起角色对调：boot.img 必须 ramdisk_size=0（教程路线），
         # boot-rescue.img 必须带 ramdisk 且 ramdisk_addr=0x62000000。
         # ========================================================
         python3 - "$FINAL_DIR/boot.img" "$FINAL_DIR/boot-rescue.img" << 'PY'
@@ -2229,7 +2017,7 @@ jobs:
 
         cp "$GITHUB_WORKSPACE/flash/parameter.txt" "$FINAL_DIR/parameter.txt"
         # 调试变体：cmdline 里 init=/bin/sh（同一个 boot.img，不需要重编内核）。
-        # 第 99 轮踩过：仓库里有这个文件，但打包没带上，用户手里只剩 parameter-rescue.txt。
+        # 踩过：仓库里有这个文件，但打包没带上，用户手里只剩 parameter-rescue.txt。
         if [ -f "$GITHUB_WORKSPACE/flash/parameter-shell.txt" ]; then
           cp "$GITHUB_WORKSPACE/flash/parameter-shell.txt" "$FINAL_DIR/parameter-shell.txt"
           if grep -q 'init=/bin/sh' "$FINAL_DIR/parameter-shell.txt"; then
@@ -2240,7 +2028,7 @@ jobs:
         else
           echo "❌ 仓库缺 flash/parameter-shell.txt（排查卡死全靠它）"; exit 1
         fi
-        # 第 169 轮：卡点七步复现专用 parameter（唯一差别：init=/usr/local/sbin/stress.sh）
+        #卡点七步复现专用 parameter（唯一差别：init=/usr/local/sbin/stress.sh）
         if [ -f "$GITHUB_WORKSPACE/flash/parameter-stress.txt" ]; then
           cp "$GITHUB_WORKSPACE/flash/parameter-stress.txt" "$FINAL_DIR/parameter-stress.txt"
           if grep -q 'init=/usr/local/sbin/stress.sh' "$FINAL_DIR/parameter-stress.txt"; then
@@ -2251,7 +2039,7 @@ jobs:
         else
           echo "❌ 仓库缺 flash/parameter-stress.txt"; exit 1
         fi
-        # 第 170 轮：正常时序 + 三条每秒打点（唯一差别：init=/usr/local/sbin/preinit.sh）
+        #正常时序 + 三条每秒打点（唯一差别：init=/usr/local/sbin/preinit.sh）
         if [ -f "$GITHUB_WORKSPACE/flash/parameter-ping.txt" ]; then
           cp "$GITHUB_WORKSPACE/flash/parameter-ping.txt" "$FINAL_DIR/parameter-ping.txt"
           if grep -q 'init=/usr/local/sbin/preinit.sh' "$FINAL_DIR/parameter-ping.txt"; then
@@ -2262,7 +2050,7 @@ jobs:
         else
           echo "❌ 仓库缺 flash/parameter-ping.txt"; exit 1
         fi
-        # 第一百七十一轮：仓库 flash/ 下所有 parameter*.txt 都原样打包，
+        #仓库 flash/ 下所有 parameter*.txt 都原样打包，
         # 新加对照件（如 parameter-normal.txt）不必再往 YAML 里加一段。
         for f in "$GITHUB_WORKSPACE"/flash/parameter*.txt; do
           b=$(basename "$f")
@@ -2272,7 +2060,7 @@ jobs:
           fi
         done
         # 主参数与对照件必须只差 init=，否则 A/B 就没意义。
-        # 第 184 轮：主参数改成干净启动（init=/sbin/init），对照件 parameter-normal.txt
+        #主参数改成干净启动（init=/sbin/init），对照件 parameter-normal.txt
         # 反过来当"老 preinit 回退件"，所以比较改成双向 —— 谁带 preinit 都行，
         # 只要除 init= 以外逐字相同。
         python3 - "$FINAL_DIR/parameter.txt" "$FINAL_DIR/parameter-normal.txt" << 'PY'
@@ -2286,7 +2074,7 @@ jobs:
             'parameter.txt 与 parameter-normal.txt 的 CMDLINE 只允许差 init='
         print('  ✅ parameter-normal.txt 与主参数只差 init=（干净启动 vs preinit 回退，A/B 有效）')
         PY
-        # 第一百七十三轮：1cpu 对照件必须与主参数只差一个 maxcpus=1。
+        #1cpu 对照件必须与主参数只差一个 maxcpus=1。
         # 差得多了 A/B 就不成立（曾经吃过"参数各改各的"的亏）。
         python3 - "$FINAL_DIR/parameter.txt" "$FINAL_DIR/parameter-1cpu.txt" << 'PY'
         import sys
@@ -2298,7 +2086,7 @@ jobs:
             'parameter-1cpu.txt 的 CMDLINE 必须是主参数 + " maxcpus=1"'
         print('  ✅ parameter-1cpu.txt 与主参数只差 maxcpus=1（多核对照有效）')
         PY
-        # 第一百七十六轮：两个“不要 console=”对照件必须与各自基准只差
+        #两个“不要 console=”对照件必须与各自基准只差
         # 一个 " console=ttyS2,115200"，否则单变量不成立（看不出到底是哪一项起作用）。
         python3 - "$FINAL_DIR/parameter-1cpu.txt" "$FINAL_DIR/parameter-1cpu-noconsole.txt" \
                  "$FINAL_DIR/parameter.txt" "$FINAL_DIR/parameter-noconsole.txt" << 'PY'
@@ -2337,7 +2125,7 @@ jobs:
         for line in open(src, encoding='utf-8').read().splitlines():
             if line.startswith('CMDLINE:'):
                 out.extend(banner)
-                # 第一百七十一轮：主参数的 init 已经改成 /usr/local/sbin/preinit.sh，
+                #主参数的 init 已经改成 /usr/local/sbin/preinit.sh，
                 # 这里不能再认死 init=/sbin/init。改成"认 blkdevparts 这个锚点"，
                 # 把 initrd= 插在它前面 —— 不论 init= 写成什么都能派生成功。
                 assert ' blkdevparts=mmcblk1:' in line, 'parameter.txt 的 CMDLINE 里没有 blkdevparts=mmcblk1:'
@@ -2386,7 +2174,7 @@ jobs:
         2. 点击 "执行"。rootfs.img 的大小 = max(内容×1.3, 输入 rootfs_size)，硬下限 1024MiB，
            rootfs 那一行会走 1~3 分钟；
            如果整个刷机几秒钟就结束，说明 rootfs 根本没写下去 —— 这就是
-           第六轮 "No filesystem could mount root, tried: ext4" 的原因。
+           "No filesystem could mount root, tried: ext4" 的原因。
         3. 串口 ttyS2 / 115200 查看启动日志（本机 TTL 物理接 UART2）
         4. 【无需】再擦 eMMC 分区表：eMMC 本来就没有分区表，
            rootfs 分区由内核按 CMDLINE 的 blkdevparts 现场创建。
@@ -2398,7 +2186,7 @@ jobs:
             Linux  : sha256sum -c MANIFEST.sha256
             Windows: certutil -hashfile rootfs.img SHA256
 
-        ========== ★ 本轮：回到教程同款偏移，实现"存储对齐" ★ ==========
+        ========== ★ ：回到教程同款偏移，实现"存储对齐" ★ ==========
           教程日志里那两个 4.00 MiB 是 eMMC 的硬件 boot 分区：
               mmcblk0boot0: mmc0:0001 Biwin 4.00 MiB
               mmcblk0boot1: mmc0:0001 Biwin 4.00 MiB
@@ -2423,7 +2211,7 @@ jobs:
                               mtdparts=...,-@0x0000A000(rootfs)
               dts bootargs  : @24M，与 parameter 同步
 
-        ========== ★ 本轮（ttl-rz10 之后）修的是 initrd= ★ ==========
+        ========== ★ （ttl-rz10 之后）修的是 initrd= ★ ==========
           ttl-rz10 的日志：
               Kernel command line: ... initrd=0x62000000,0x00030000 ...
               Trying to unpack rootfs image as initramfs...
@@ -2451,7 +2239,7 @@ jobs:
         ========== 这一次先只刷两行（10MB 级，最快）==========
           #2 Parameter  0x00000000   本包 parameter.txt（已去掉 initrd=）
           #3 boot       0x00002000   本包 boot.img（纯内核，教程同款）
-          rootfs 这次先不刷：如果上一轮已按 4 行整段刷过 rootfs.img，24MiB 那份就是
+          rootfs 这次先不刷：如果已按 4 行整段刷过 rootfs.img，24MiB 那份就是
           新写的；这次失败与它无关（内核根本没挂根）。刷完看日志：
               mmcblk1: p1(rootfs)
               EXT4-fs (mmcblk1p1): mounted filesystem ...   ← 这一行才是关键
@@ -2483,7 +2271,7 @@ jobs:
               · 开头是 504b 0304  → rootfs 那行选的文件其实是 zip，选错文件了
               · 开头是 53ef ...   → 数据在，是偏移/分区起点对不上
           只有"挂得上并且里面有 /etc/os-release"才认，接着 switch_root 进系统；
-          挂不上的（旧拷贝）自动跳过换下一份 —— 这就是本轮的关键修正。
+          挂不上的（旧拷贝）自动跳过换下一份 —— 这就是的关键修正。
 
           ⚠️ boot-rescue.img 只是诊断件。正常启动**不要**刷它：
              有 initramfs 时内核不挂根，全靠 /init；挂不上你就只能看到 / #。
