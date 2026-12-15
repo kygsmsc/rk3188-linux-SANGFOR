@@ -1342,8 +1342,16 @@ jobs:
            grep -m1 '^CMDLINE:' "$GITHUB_WORKSPACE/flash/parameter.txt" | grep -q 'clk_ignore_unused'; then
           echo "❌ 184 轮：主参数里还留着实验参数 clk_ignore_unused"; exit 1
         fi
-        grep -qF '&i2c0' "$GITHUB_WORKSPACE/kernel/dts/rk3188-adesk-std.dts" \
-          && { echo "❌ 184 轮：DTS 里又出现了 &i2c0（VGA 座没贴，i2c0 不该有节点）"; exit 1; }
+        # i2c0 允许保留"文档型 stub 节点"（把来龙去脉留在树里），但必须满足两条：
+        #   ① 该节点是 disabled；② 里面不能再挂 0x50 那颗不存在的东西。
+        if grep -qE '^&i2c0[[:space:]]*\{' "$GITHUB_WORKSPACE/kernel/dts/rk3188-adesk-std.dts"; then
+          sed -n '/^&i2c0[[:space:]]*{/,/^};/p' "$GITHUB_WORKSPACE/kernel/dts/rk3188-adesk-std.dts" \
+            | grep -q 'status = "disabled"' \
+            || { echo "❌ 184 轮：&i2c0 节点存在但不是 disabled（VGA 座没贴，该关掉）"; exit 1; }
+        fi
+        # 只查"真节点行"（行首就是节点名）；注释里保留的历史说明不算。
+        grep -qE '^[[:space:]]*(vga_edid|eeprom@50)' "$GITHUB_WORKSPACE/kernel/dts/rk3188-adesk-std.dts" \
+          && { echo "❌ 184 轮：DTS 里又出现了 0x50 幽灵 EEPROM"; exit 1; }
         grep -qE 'it66121: .*status = "disabled"' "$GITHUB_WORKSPACE/kernel/dts/rk3188-adesk-std.dts" \
           || { echo "❌ 184 轮：i2c2 的 it66121@4c 占位节点没了（原厂表里有它，只是没贴）"; exit 1; }
         test "$(grep -c 'regulator-name = "vcc_io"' "$GITHUB_WORKSPACE/kernel/dts/rk3188-adesk-std.dts")" -eq 1 \
