@@ -26,6 +26,11 @@
  *
  * 刻意不建模的三项：poweronpin(37)、WATCHDOG_PIN(38)、eMMC 48MHz，
  * 取舍理由见 docs/最终版-各硬件工作方案.md。
+ *
+ * 显示口径（191 定稿）：HDMI 是这台盒子的标准显示输出 ——
+ *   CMDLINE 里 console=ttyS2,115200 在前、console=tty0 在后，
+ *   于是 /dev/console 落在这块屏上，systemd 与内核 printk 都往屏上打；
+ *   TTL 串口仍全量收日志，只作排障兜底；SSH 走 eth0，属网络进阶通道。
  * ===================================================================
  */
 #include <dt-bindings/gpio/gpio.h>
@@ -55,13 +60,21 @@
 		/*
 		 * 这些 bootargs 只在 loader 没通过 ATAG 传 CMDLINE 时生效（兜底路径）。
 		 * 内容必须与 flash/parameter.txt 的 CMDLINE 一字不差：
-		 * 没有 maxcpus（四核全起）、没有 console=tty0、没有 initrd=。
+		 * 没有 maxcpus（四核全起）、没有 initrd=。
 		 * blkdevparts=mmcblk1:-@24M(rootfs)：eMMC 上无 MBR/GPT，由内核按命令行建
 		 * 一个 rootfs 分区（从 24MiB 到盘尾）= /dev/mmcblk1p1。
 		 * 24MiB 是实机唯一验证过能成功挂载的偏移（装载器自身占 4MiB、boot 16MiB）。
+		 *
+		 * 191 起显示口径改了：HDMI 是这台盒子的标准显示输出，串口只是排障兜底。
+		 *   console=ttyS2,115200  ← 先注册，内核日志照样全量走串口（TTL 抓 log 不变）
+		 *   console=tty0          ← 后注册 = 最后一个 console 就是 /dev/console，
+		 *                            systemd 的输出和内核 printk 都落到 HDMI 这块屏上
+		 *   fbcon=nodefer         ← 关掉 fbcon 延迟接管，fbdev 一注册就绑控制台，
+		 *                            否则要等用户态打开 /dev/tty0 才接管（≈16s 之后）
+		 * 顺序不能反：把 tty0 写在前面，/dev/console 又会回到串口，屏上只剩光标。
 		 */
-		stdout-path = "serial2:115200n8";
-		bootargs = "earlyprintk keep_bootcon console=ttyS2,115200 root=/dev/mmcblk1p1 rootfstype=ext4 rw rootwait init=/sbin/init blkdevparts=mmcblk1:-@24M(rootfs) mtdparts=rk29xxnand:0x00008000@0x00002000(boot),-@0x0000A000(rootfs) dwc_driver=2 usbcore.autosuspend=-1 dwc2.power_down=0 clk_ignore_unused pd_ignore_unused";
+		stdout-path = "serial2:115200n8"; /* 只给 earlycon 用：那时还没有显存可画 */
+		bootargs = "earlyprintk keep_bootcon console=ttyS2,115200 console=tty0 fbcon=nodefer root=/dev/mmcblk1p1 rootfstype=ext4 rw rootwait init=/sbin/init blkdevparts=mmcblk1:-@24M(rootfs) mtdparts=rk29xxnand:0x00008000@0x00002000(boot),-@0x0000A000(rootfs) dwc_driver=2 usbcore.autosuspend=-1 dwc2.power_down=0 clk_ignore_unused pd_ignore_unused";
 	};
 
 	memory@60000000 {

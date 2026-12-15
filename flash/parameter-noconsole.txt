@@ -159,7 +159,9 @@ KERNEL_IMG:0x60408000
 # parameter-noconsole.txt
 #   四核 + 彻底不给内核控制台（只留 earlyprintk）
 # =====================================================================
-# 与 parameter.txt 的唯一差别：CMDLINE 里删掉 console=ttyS2,115200。
+# 与 parameter.txt 的唯一差别：CMDLINE 里删掉整段
+#   "console=ttyS2,115200 console=tty0 fbcon=nodefer"
+# （191 起两个控制台一起删；只删串口会留下 console=tty0，那就不是"无控制台"了）。
 # 只在「1cpu-noconsole 能过、但四核还想再验一遍」时用。
 # 判读同 1cpu-noconsole：能进 login 就说明控制台那条链是真凶。
 # =====================================================================

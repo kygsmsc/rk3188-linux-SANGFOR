@@ -911,6 +911,103 @@ systemctl enable serial-getty@ttyS2.service 2>/dev/null || true
 systemctl enable getty@tty1.service 2>/dev/null \
   || ln -sf /lib/systemd/system/getty@.service /etc/systemd/system/getty.target.wants/getty@tty1.service 2>/dev/null || true
 
+# ---- 190：屏幕一通电就该看到"从 boot 起的日志"，而不是只有一个光标 ----
+# 物理事实（软件绕不过去）：这块屏要等三件事做完才有信号——
+#   VOP 出图（约 6s）→ DRM fbdev 注册 → MS7210 打开 TMDS（本机约 16s）。
+# 在那之前写进 vt1 的东西只躺在显存缓冲里，屏幕是黑的。所以：
+#   ① 等"显示通路点亮 + fbcon 接管"两个事件；
+#   ② 立刻把 dmesg 全量回放到 /dev/tty1（第一屏就是完整启动日志）；
+#   ③ 之后内核消息继续实时打到这块屏；
+#   ④ agetty 排在回放之后启动；Debian/Ubuntu 的 getty@.service 自带 --noclear，
+#      所以回放内容不会被登录提示清掉。
+cat > /usr/local/sbin/console-bootlog.sh << 'CBLOG'
+#!/bin/sh
+# 等显示通路就绪（最多 30s），再把启动日志回放到 tty1。
+wait_ready() {
+    i=0
+    while [ $i -lt 30 ]; do
+        if [ -e /sys/class/graphics/fb0 ] &&
+           dmesg 2>/dev/null | grep -q "点亮显示通路"; then
+            return 0
+        fi
+        sleep 1
+        i=$((i+1))
+    done
+    return 1
+}
+[ -c /dev/tty1 ] || exit 0
+if wait_ready; then
+    echo "CBLOG 显示通路已就绪，开始回放（t=$(cut -d. -f1 /proc/uptime)s）" > /dev/kmsg 2>/dev/null
+else
+    echo "CBLOG 等显示通路超时（t=$(cut -d. -f1 /proc/uptime)s），照常回放" > /dev/kmsg 2>/dev/null
+fi
+LINES=$(dmesg 2>/dev/null | wc -l)
+{
+    echo "============ 启动日志（从 boot 起，共 ${LINES} 行）============"
+    dmesg 2>/dev/null
+    echo "============ 以上为启动日志 · 下面可以登录 ============"
+} > /dev/tty1 2>/dev/null
+echo "CBLOG 已回放 ${LINES} 行到 tty1" > /dev/kmsg 2>/dev/null
+exit 0
+CBLOG
+chmod +x /usr/local/sbin/console-bootlog.sh
+
+cat > /etc/systemd/system/console-bootlog.service << 'CBUNIT'
+[Unit]
+Description=HDMI 控制台：显示通路点亮后回放启动日志
+After=local-fs.target
+Before=getty@tty1.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/console-bootlog.sh
+TimeoutStartSec=90
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+CBUNIT
+systemctl enable console-bootlog.service 2>/dev/null || true
+
+# 让 getty@tty1 排在回放之后（否则 agetty 的提示先占屏、日志再糊上来）
+mkdir -p /etc/systemd/system/getty@tty1.service.d
+cat > /etc/systemd/system/getty@tty1.service.d/10-after-bootlog.conf << 'GETTYDROP'
+[Unit]
+After=console-bootlog.service
+GETTYDROP
+
+# ---- 190/191：console-tail 降级为"应急文件"，默认不启用 ----
+# 190 时 CMDLINE 里没有 console=tty0，内核 printk 根本不进 vt1，只能靠
+# dmesg --follow 再写一遍到 tty1 来"补实时"。191 起 HDMI 就是标准控制台
+# （console=tty0 写在串口之后 = /dev/console 落在这块屏上，见 flash/parameter.txt），
+# 内核自己就在往屏上打，再镜像一遍只会让每行出现两次 —— 所以这里只装不 enable。
+# 真要用（比如临时把 console=tty0 去掉排查）：systemctl start console-tail。
+cat > /usr/local/sbin/console-tail.sh << 'CTAIL'
+#!/bin/sh
+[ -c /dev/tty1 ] || exit 0
+# --follow 读的是 /dev/kmsg（非破坏性），不会把别的读者的环形缓冲读空。
+exec dmesg --follow > /dev/tty1 2>/dev/null
+CTAIL
+chmod +x /usr/local/sbin/console-tail.sh
+
+cat > /etc/systemd/system/console-tail.service << 'CTUNIT'
+[Unit]
+Description=HDMI 控制台：内核日志实时镜像到 tty1
+After=console-bootlog.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/console-tail.sh
+Restart=always
+RestartSec=2
+Nice=10
+
+[Install]
+WantedBy=multi-user.target
+CTUNIT
+# 191：故意**不** enable（内核已经是这块屏的控制台，镜像会重复刷屏）
+# systemctl enable console-tail.service 2>/dev/null || true
+
 # ---- 第八十八~九十四轮：电源轻触开关（最终语义：开机门禁，已内核化）----
 # 硬件事实（实测定稿，此前"锁存电路"的判断已被推翻）：
 #   * 面板键是瞬时轻触开关：运行中短按只让 gpio0-4 出现一个脉冲，PMIC 不响应，
@@ -1344,13 +1441,16 @@ if [ "${SERIAL_ONLY}" = "yes" ]; then
   systemctl mask systemd-resolved.service NetworkManager.service networking.service \
                  wpa_supplicant.service systemd-networkd.service \
                  systemd-networkd.socket systemd-networkd-wait-online.service \
-                 NetworkManager-wait-online.service \
-                 getty@tty1.service 2>/dev/null || true
+                 NetworkManager-wait-online.service 2>/dev/null || true
+  # 190：getty@tty1 **不许**再进掩码列表。189 的实机结果是
+  #   `Loaded: masked (Reason: Unit getty@tty1.service is masked.)`
+  #   → HDMI 上只有一个光标、键盘敲什么都没进程读 → "键鼠不能用"。
+  #   原因就是 189 在前面 enable 了，随后这段 SERIAL_ONLY 又把它 link 到 /dev/null。
+  #   要让屏幕能登录，tty1 的 agetty 必须真的跑起来。
   # 兜底：systemctl 在 chroot 里万一降级失败，就直接手工建符号链接，保证一定落盘
   for u in systemd-resolved NetworkManager networking wpa_supplicant \
            systemd-networkd systemd-networkd.socket systemd-networkd-wait-online \
-           NetworkManager-wait-online \
-           getty@tty1; do
+           NetworkManager-wait-online; do
     # 注意：socket 单元不能补 .service 后缀，否则会造出 systemd-networkd.socket.service
     case "$u" in
       *.socket) UNIT="$u" ;;
@@ -1366,9 +1466,25 @@ if [ "${SERIAL_ONLY}" = "yes" ]; then
       echo "❌ 无法 mask ${UNIT}（构建产物可能仍会卡在 network.target）"
     fi
   done
-  echo "✅ SERIAL_ONLY=yes：已 mask 网络栈（systemd-resolved / NetworkManager / networking / wpa_supplicant / systemd-networkd）与 getty@tty1"
+  echo "✅ SERIAL_ONLY=yes：已 mask 网络栈（systemd-resolved / NetworkManager / networking / wpa_supplicant / systemd-networkd）；tty1 的 agetty 保留（190 起屏幕要能登录）"
 else
   echo "ℹ️  SERIAL_ONLY=no：保留网络栈（若 systemd-resolved 不 ready，串口 getty 会被压住）"
+fi
+
+# ---- 190：不论文本怎么走，最后都把 tty1 的 agetty 落到"真的会跑"的状态 ----
+# ① 若历史构建留下 getty@tty1 -> /dev/null 的掩码链接，先删掉；
+# ② unmask 一遍（幂等）；③ enable 进 getty.target.wants。
+# 判据（实机上要看得到）：systemctl status getty@tty1 => enabled / active (running)。
+if [ -L /etc/systemd/system/getty@tty1.service ]; then
+  rm -f /etc/systemd/system/getty@tty1.service
+fi
+systemctl unmask getty@tty1.service 2>/dev/null || true
+systemctl enable getty@tty1.service 2>/dev/null \
+  || ln -sf /lib/systemd/system/getty@.service /etc/systemd/system/getty.target.wants/getty@tty1.service 2>/dev/null || true
+if [ -L /etc/systemd/system/getty.target.wants/getty@tty1.service ]; then
+  echo "✅ getty@tty1 -> $(readlink /etc/systemd/system/getty.target.wants/getty@tty1.service)"
+else
+  echo "❌ getty@tty1 没有 enable 成功（屏幕将没有登录口）"
 fi
 
 echo "========== 审计 =========="
