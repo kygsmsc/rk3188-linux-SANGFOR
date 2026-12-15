@@ -175,9 +175,17 @@
 		regulator-boot-on;
 	};
 
+	/* 第 184 轮：这根假 regulator 与 RK808 的 DCDC4 原来**同名**都叫 "vcc_io"，
+	 * 每次启动 debugfs 都会报
+	 *   debugfs: Directory 'vcc_io' with parent 'regulator' already present!
+	 * 现在把它的 regulator-name 改成 vcc_io_stub（label 仍是 vcc_io，所有引用照旧），
+	 * 报警消失。
+	 * 真正的 3.3V 轨是 RK808 DCDC4（label vcc_io_rk，always-on/boot-on）。
+	 * 以后要彻底正统化，就把 emmc/mmc0/emac 的 vmmc-supply、phy-supply 改指 &vcc_io_rk，
+	 * 再删掉这个占位节点——那要跟着调 regulator 上电顺序，不放在本轮。 */
 	vcc_io: vcc-io-regulator {
 		compatible = "regulator-fixed";
-		regulator-name = "vcc_io";
+		regulator-name = "vcc_io_stub";
 		regulator-min-microvolt = <3300000>;
 		regulator-max-microvolt = <3300000>;
 		regulator-always-on;
