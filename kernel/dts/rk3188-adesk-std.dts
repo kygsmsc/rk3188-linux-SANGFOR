@@ -546,12 +546,13 @@
 	 */
 	local-mac-address = [02 ad 3e 31 88 01];
 
-	pinctrl-names = "default";
-	 * GPIOD0/D1 已被 mdio-gpio 当 GPIO 用掉了，这里不能再申请为 EMAC 复用功能，
+	/* GPIOD0/D1 已被 mdio-gpio 当 GPIO 用掉了，这里不能再申请为 EMAC 复用功能，
 	 * 否则 pinctrl 会把同一只脚配成两种功能，后者覆盖前者。 */
+	pinctrl-names = "default";
 	pinctrl-0 = <&emac_xfer>;
 	status = "okay";
 
+	/* 硬件 MDIO 总线留空是有意的：
 	 *   mdio {
 	 *           #address-cells = <1>;
 	 *           #size-cells = <0>;
