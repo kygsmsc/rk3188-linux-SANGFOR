@@ -1335,6 +1335,20 @@ jobs:
         grep -qF 'AT8563S' "$GITHUB_WORKSPACE/kernel/dts/rk3188-adesk-std.dts" \
           || { echo "❌ 183 轮：DTS 里没有 AT8563S 定案注释/节点说明"; exit 1; }
         echo "  ✅ 183：蓝灯 = 内核 timer 触发（1Hz×60 → 常亮），RTC = AT8563S@i2c1 0x51"
+        # 【第 184 轮】CMDLINE 收口 + i2c 拓扑锁定 + 假 vcc_io 去重。
+        grep -q '^CMDLINE:.*init=/sbin/init' "$GITHUB_WORKSPACE/flash/parameter.txt" \
+          || { echo "❌ 184 轮：主参数没改成干净启动（init=/sbin/init）"; exit 1; }
+        if grep -q '^CMDLINE:' "$GITHUB_WORKSPACE/flash/parameter.txt" && \
+           grep -m1 '^CMDLINE:' "$GITHUB_WORKSPACE/flash/parameter.txt" | grep -q 'clk_ignore_unused'; then
+          echo "❌ 184 轮：主参数里还留着实验参数 clk_ignore_unused"; exit 1
+        fi
+        grep -qF '&i2c0' "$GITHUB_WORKSPACE/kernel/dts/rk3188-adesk-std.dts" \
+          && { echo "❌ 184 轮：DTS 里又出现了 &i2c0（VGA 座没贴，i2c0 不该有节点）"; exit 1; }
+        grep -qE 'it66121: .*status = "disabled"' "$GITHUB_WORKSPACE/kernel/dts/rk3188-adesk-std.dts" \
+          || { echo "❌ 184 轮：i2c2 的 it66121@4c 占位节点没了（原厂表里有它，只是没贴）"; exit 1; }
+        test "$(grep -c 'regulator-name = "vcc_io"' "$GITHUB_WORKSPACE/kernel/dts/rk3188-adesk-std.dts")" -eq 1 \
+          || { echo "❌ 184 轮：vcc_io 仍然重名（两个 regulator 同名会让 debugfs 报警）"; exit 1; }
+        echo "  ✅ 184：主参数干净启动 / i2c 拓扑与原厂一致 / vcc_io 只有一个真身"
         echo "  ✅ ms7210 160：registered_fb 画 8 条彩条（1.5s + 30s），判「黑屏是没内容还是像素没到」"
         # 【第 151/152 轮】150 四组 0x1207 全试完 RD0..2 仍全 0，且回读等于写入 ⇒「检测没使能」排除；
         # 反汇编也确认 DVIN 配置序列与原厂逐条一致。151 实机发现两件事：
@@ -2181,16 +2195,20 @@ jobs:
             echo "  ✅ $b（仓库自带变体，原样打包）"
           fi
         done
-        # 主参数与对照件必须只差 init=，否则 A/B 就没意义
+        # 主参数与对照件必须只差 init=，否则 A/B 就没意义。
+        # 第 184 轮：主参数改成干净启动（init=/sbin/init），对照件 parameter-normal.txt
+        # 反过来当"老 preinit 回退件"，所以比较改成双向 —— 谁带 preinit 都行，
+        # 只要除 init= 以外逐字相同。
         python3 - "$FINAL_DIR/parameter.txt" "$FINAL_DIR/parameter-normal.txt" << 'PY'
         import sys
         def cm(p):
             return [l.rstrip('\n') for l in open(p, encoding='utf-8')
                     if l.startswith('CMDLINE:')][0]
         a, b = cm(sys.argv[1]), cm(sys.argv[2])
-        assert a.replace('init=/usr/local/sbin/preinit.sh', 'init=/sbin/init') == b, \
+        pre, new = 'init=/usr/local/sbin/preinit.sh', 'init=/sbin/init'
+        assert (a.replace(pre, new) == b) or (b.replace(pre, new) == a), \
             'parameter.txt 与 parameter-normal.txt 的 CMDLINE 只允许差 init='
-        print('  ✅ parameter-normal.txt 与主参数只差 init=（A/B 对照有效）')
+        print('  ✅ parameter-normal.txt 与主参数只差 init=（干净启动 vs preinit 回退，A/B 有效）')
         PY
         # 第一百七十三轮：1cpu 对照件必须与主参数只差一个 maxcpus=1。
         # 差得多了 A/B 就不成立（曾经吃过"参数各改各的"的亏）。
