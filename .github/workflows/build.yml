@@ -412,11 +412,13 @@ jobs:
           grep -q "^${sym}=y" .config || { echo "❌ ${sym} 未启用"; exit 1; }
           echo "  ✅ ${sym}=y"
         done
-        # 189：fbcon 反过来要打开 —— 用户要 HDMI 上同步看到启动日志与登录提示。
+        # 189/191：fbcon 必须打开 —— HDMI 是这台盒子的标准显示输出。
         # 历史包袱：167 起它被当成"printk 全哑"的嫌疑对象关掉，后来已被证伪
-        # （卡死时 ttyS2 也一起哑，说明不是 fbcon 抢了控制台）。这版用两条兜底：
-        #   · keep_bootcon + console=ttyS2 保住串口这条独立通道；
-        #   · fbcon 只作为额外控制台，不写 console=tty0，不动 /dev/console。
+        # （卡死时 ttyS2 也一起哑，说明不是 fbcon 抢了控制台）。
+        # 191 定稿的三条通道：
+        #   · HDMI（标准）：console=tty0 写在 console= 的最后 → /dev/console 在这块屏上；
+        #   · TTL 串口（兜底）：console=ttyS2,115200 仍全量收内核日志，排障照旧能抓；
+        #   · SSH（进阶）：eth0 由 emac-netd 拉起，sshd 常驻。
         grep -q "^CONFIG_FRAMEBUFFER_CONSOLE=y" .config \
           || { echo "❌ 189 要求打开 CONFIG_FRAMEBUFFER_CONSOLE（HDMI 要出启动日志）"; exit 1; }
         grep -q "^CONFIG_FONT_8x16=y" .config \
@@ -990,8 +992,11 @@ jobs:
             fi
             echo "  ✅ ${ko}.ko -> ${hit#${GITHUB_WORKSPACE}/}"
           done
-          if [ -f "${KO_ROOT}/"*/modules.dep ]; then
-            grep -q "emac_rockchip" "${KO_ROOT}/"*/modules.dep \
+          # 不要用 [ -f "${KO_ROOT}/"*/modules.dep ]：通配展开成多个路径时
+          # test 会报 "too many arguments" 并静默为假，构建就误报"找不到 modules.dep"。
+          MDEP=$(find "$KO_ROOT" -name modules.dep 2>/dev/null | head -1)
+          if [ -n "$MDEP" ]; then
+            grep -q "emac_rockchip" "$MDEP" \
               || { echo "❌ modules.dep 里没有 emac_rockchip（depmod 失败，modprobe 会找不到）"; exit 1; }
             echo "  ✅ modules.dep 已登记 emac_rockchip"
           else
@@ -1073,6 +1078,23 @@ jobs:
           grep -q "$kw" /tmp/chk-dtb.dts || { echo "❌ DTB 里缺少 [$kw]"; exit 1; }
           echo "  ✅ DTB 含 $kw"
         done
+
+        # 191：DTB 的 bootargs 必须与 parameter.txt 的 CMDLINE 一字不差
+        # （两处各写一份是历史坑：改一处忘一处就会出现"头里写了、实机没有"的假象）。
+        python3 - "$GITHUB_WORKSPACE/flash/parameter.txt" /tmp/chk-dtb.dts << 'PY'
+        import re, sys
+        cm = [l for l in open(sys.argv[1], encoding='utf-8') if l.startswith('CMDLINE:')][0]
+        cm = cm[len('CMDLINE:'):].strip()
+        dts = open(sys.argv[2], encoding='utf-8', errors='replace').read()
+        m = re.search(r'bootargs = "([^"]*)"', dts)
+        assert m, 'DTB 里找不到 chosen/bootargs'
+        b = m.group(1)
+        assert b == cm, ('DTB 的 bootargs 与 parameter.txt 的 CMDLINE 不一致\n'
+                         '  dts = %s\n  par = %s' % (b, cm))
+        assert 'console=ttyS2,115200 console=tty0' in b, \
+            'DTB bootargs 里 console=tty0 必须排在 console=ttyS2 之后'
+        print('  ✅ DTB bootargs 与 parameter.txt CMDLINE 一字不差（console=ttyS2 在前、console=tty0 在后）')
+        PY
 
         # ========================================================
         # MS7210 驱动（终版）守卫：芯片认到并保持复位释放 / 1080p60 点亮 / 彩条自检
@@ -1223,6 +1245,38 @@ jobs:
           || { echo "❌ 189：驱动没按 fbcon 关掉彩条覆盖（会把启动日志盖掉）"; exit 1; }
         echo "  ✅ 189：红灯即亮/蓝灯 1s 起闪 8s 转常亮 | eMMC 48MHz(DT+cru+clk flag) | 首启一次性扩容 | HDMI 控制台+USB 键鼠+电源键策略"
 
+        # 190：屏幕登录 + 启动日志回放的结构守卫。
+        # 189 的实机教训：SERIAL_ONLY 那段又把 getty@tty1 mask 回 /dev/null，
+        # 于是 HDMI 上只剩一个光标、键盘敲了没人读 —— 这里直接按代码结构断言。
+        python3 - "$GITHUB_WORKSPACE/rootfs/rootfs_inner.sh" <<'RBCHK'
+        import sys
+        src = open(sys.argv[1], encoding='utf-8').read()
+        fail = []
+        i = src.index('if [ "${SERIAL_ONLY}" = "yes" ]; then')
+        j = src.index('\nelse\n', i)
+        blk = '\n'.join(L for L in src[i:j].split('\n')
+                       if not L.strip().startswith('#'))
+        if 'getty@tty1' in blk:
+            fail.append('SERIAL_ONLY 掩码块里仍含 getty@tty1（会把屏幕登录口关掉）')
+        for key in ('console-bootlog.sh', 'console-bootlog.service',
+                    'getty@tty1.service.d/10-after-bootlog.conf',
+                    'systemctl unmask getty@tty1.service'):
+            if key not in src:
+                fail.append('缺 %s' % key)
+        if 'Before=getty@tty1.service' not in src:
+            fail.append('console-bootlog 没有 Before=getty@tty1.service（登录提示会先占屏）')
+        if '> /dev/tty1' not in src:
+            fail.append('回放没有写到 /dev/tty1')
+        # 191：内核自己就是这块屏的控制台了（console=tty0），再把 dmesg 镜像一遍
+        # 会让每行日志在屏上出现两次。console-tail 只留作应急文件，不许 enable。
+        for L in src.split('\n'):
+            s = L.strip()
+            if s.startswith('systemctl enable') and 'console-tail' in s:
+                fail.append('191：console-tail 不许 enable（会与 console=tty0 重复刷屏）')
+        if fail:
+            print('❌ 190/191：' + '；'.join(fail)); sys.exit(1)
+        print('  ✅ 190/191：tty1 不再被掩码 | 回放排在 getty 之前 | 日志写 /dev/tty1 | console-tail 未 enable（内核控制台独占输出）')
+        RBCHK
         # DTS 语法体检（189）：块注释必须闭合，且注释外不许出现以 '*' 开头的行。
         # 教训：188 清轮次痕迹时删掉了 '/*'，却留下 ' * 正文'，DTC 直接
         #   rk3188-adesk-std.dts:551.5-6 syntax error；而"数大括号"根本查不出来
@@ -1741,16 +1795,15 @@ jobs:
         print('  ✅ blkdevparts rootfs 起点 = %d MiB（mtdparts %d MiB + 工具 4MiB）'
               % (bp >> 20, mtb >> 20))
         PYCHK
-        # CMDLINE 里不能再有 console=tty0。
-        # fbcon 已关，tty0 只是一个没有显示驱动的 dummy 控制台：
-        # 留着它等于让 journald/systemd 把输出写进一个没人看的地方，
-        # 而且很容易再把人误导到"是不是 console 顺序的锅"上。
+        # 191：HDMI 是标准显示输出，CMDLINE 必须有 console=tty0，且必须排在串口之后
+        # （内核取"最后一个 console=" 当 /dev/console；写反了屏上就只剩光标）。
+        # 串口那条同时保留：它是排障兜底，内核日志照旧全量走 TTL。
         case "${CMDLINE_BOOT}" in
-          *console=tty0*)
-            echo "❌ 已关 fbcon，CMDLINE 不许再出现 console=tty0"
-            exit 1 ;;
+          *"console=ttyS2,115200 console=tty0 fbcon=nodefer"*)
+            echo "  ✅ CMDLINE：console=ttyS2 在前、console=tty0 在后（/dev/console 落在 HDMI）+ fbcon=nodefer" ;;
           *)
-            echo "  ✅ CMDLINE 只有 console=ttyS2（printk 单控制台）" ;;
+            echo "❌ CMDLINE 必须含 \"console=ttyS2,115200 console=tty0 fbcon=nodefer\"（顺序不能反）"
+            exit 1 ;;
         esac
         # 卡死已经定性为"机器真死"（173 的 LED 心跳在卡住时
         # 一动不动），而所有死点都落在
@@ -2037,7 +2090,8 @@ jobs:
             print('  kernel_addr  : 0x%08x  kernel_size: %d' % (kaddr, ksize))
             print('  ramdisk_addr : 0x%08x  ramdisk_size: %d' % (raddr, rsize))
             print('  page_size    :', page)
-            for token in ('blkdevparts=mmcblk1:', 'root=/dev/mmcblk1p1', 'console=ttyS2'):
+            for token in ('blkdevparts=mmcblk1:', 'root=/dev/mmcblk1p1',
+                          'console=ttyS2', 'console=tty0', 'fbcon=nodefer'):
                 assert token in cmd, path + ' 头 cmdline 缺少: ' + token
             assert kaddr == 0x60408000, path + ' kernel_addr 应为 0x60408000'
             assert page == 16384, path + ' page_size 应为 16384'
@@ -2127,7 +2181,8 @@ jobs:
         print('  ✅ parameter-1cpu.txt 与主参数只差 maxcpus=1（多核对照有效）')
         PY
         #两个“不要 console=”对照件必须与各自基准只差
-        # 一个 " console=ttyS2,115200"，否则单变量不成立（看不出到底是哪一项起作用）。
+        # 一段 " console=ttyS2,115200 console=tty0 fbcon=nodefer"，否则单变量不成立。
+        # 191 起这段是两个控制台一起删：只删串口会留下 console=tty0，那不是"无控制台"。
         python3 - "$FINAL_DIR/parameter-1cpu.txt" "$FINAL_DIR/parameter-1cpu-noconsole.txt" \
                  "$FINAL_DIR/parameter.txt" "$FINAL_DIR/parameter-noconsole.txt" << 'PY'
         import sys
@@ -2135,11 +2190,14 @@ jobs:
             return [l.rstrip('\n') for l in open(p, encoding='utf-8')
                     if l.startswith('CMDLINE:')][0]
         a, b, c, d = [cm(p) for p in sys.argv[1:5]]
-        assert b == a.replace(' console=ttyS2,115200', '', 1) and 'console=' not in b, \
-            'parameter-1cpu-noconsole.txt 必须 = 1cpu 基准删掉 console=ttyS2,115200'
-        assert d == c.replace(' console=ttyS2,115200', '', 1) and 'console=' not in d, \
-            'parameter-noconsole.txt 必须 = 主参数删掉 console=ttyS2,115200'
-        print('  ✅ 两个 noconsole 对照件都只差 console=ttyS2,115200（单变量成立）')
+        noCC = ' console=ttyS2,115200 console=tty0 fbcon=nodefer'
+        assert b == a.replace(noCC, '', 1) and 'console=' not in b, \
+            'parameter-1cpu-noconsole.txt 必须 = 1cpu 基准删掉整段 console=（串口+tty0+nodefer）'
+        assert d == c.replace(noCC, '', 1) and 'console=' not in d, \
+            'parameter-noconsole.txt 必须 = 主参数删掉整段 console=（串口+tty0+nodefer）'
+        assert noCC in a and noCC in c, \
+            '基准参数里找不到整段 console=，191 口径被改坏了'
+        print('  ✅ 两个 noconsole 对照件都只差整段 console=（单变量成立）')
         PY
         # 救援件配套参数（唯一差别：CMDLINE 保留 initrd=），只给 boot-rescue.img 用。
         # 仓库里有就用仓库的；没有就从 parameter.txt 现派生一份，保证 blkdevparts
