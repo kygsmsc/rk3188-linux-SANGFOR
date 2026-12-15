@@ -87,3 +87,22 @@ Bus speed (slot 0) = 31821429Hz (slot req 52000000Hz, actual 31821429HZ div = 0)
 ## 下一包（185）预告
 
 显示按原厂：MS7210 拆成标准 `drm_bridge`（RGB 并口 → TMDS），VOP 交回 `rockchip-drm`；出 1920x1080p60（原厂是 1080p60，dclk 148.5 MHz）、15.72s 做 `set_swing`；诊断代码全部搬进 debugfs。
+
+## 编译报错与修复（第 184 轮 b）
+
+Actions 报：
+
+```
+❌ 184 轮：DTS 里又出现了 &i2c0（VGA 座没贴，i2c0 不该有节点）
+```
+
+**原因**：我那条守卫写得太粗 —— `grep -qF '&i2c0'` 会把注释里的说明文字也算进去，而 DTS 里本来就**留着一个文档型 `&i2c0` stub 节点**（把"删掉 0x50 幽灵 EEPROM 的来龙去脉"写在里面）。
+
+**改法分两步，都不影响硬件行为以外的判断**：
+
+1. DTS 里那个 `&i2c0` 节点从 `status = "okay"` 改成 **`status = "disabled"`**。理由：i2c0 上现在一颗片子都没有（VGA 座焊盘是空的、原厂那颗 `vga_i2c@0x50` 也就不存在），关掉它就不注册 host、不占脚、不再产生 `unexpected irq in STOP`。节点本身留着当文档（ARM 惯例的 stub 节点）。
+2. 守卫改成"结构化检查"而不是字符串匹配：
+   - 若 `&i2c0` 节点存在，它必须是 `status = "disabled"`
+   - 只查**行首就是节点名**的 `vga_edid` / `eeprom@50`（注释里的历史说明不算）
+
+本地复跑：`&i2c0` 区间里确实是 disabled、真节点里没有 0x50、`vcc_io` 只剩一处、YAML 6 个 step `bash -n` 全过、DTS 大括号 85/85。
