@@ -124,3 +124,33 @@ Actions 报：
 同时把 `parameter-normal.txt` 恢复成**老 preinit 回退件**（`init=/usr/local/sbin/preinit.sh`，除该字段外与主参数逐字相同），这样 A/B 对照依旧成立。
 
 本地复算：init 双向断言 ✅、`1cpu = 主 + maxcpus=1` ✅、两条 noconsole 派生 ✅、主参数仍含 `clk_ignore_unused pd_ignore_unused` ✅；YAML `safe_load` ✅；6 个 step `bash -n` 全过。
+
+## 实机反馈与修复（第 184 轮 d）：蓝灯闪 60 次后不是常亮而是灭了
+
+你刷 184c 的结果：**5 次冷启动全进 login、网口正常、`already present` 报警消失、`2002d000.i2c` 那条也彻底没了**——184 的三件事都达成。
+
+唯一没达成的是蓝灯收尾：闪 60 次后**灭掉**，而不是原厂那样常亮。
+
+**原因**：上一版收尾写的是
+
+```
+echo none > $B/trigger      # 取消定时器触发器
+echo 1    > $B/brightness   # 再手工点亮
+```
+
+`led_trigger_set()` 在**摘掉触发器**时会把 LED 亮度清成 `LED_OFF(0)`，而这个亮度更新走的是**延迟 work**；我们紧接着手写的那次 `brightness=1` 与它并不保证先后。实测结果就是"清 0 的动作最后落地"→ 灯灭。
+
+**改法（184d）**：收尾不再手写亮度，改成把灯交给内核的 `ledtrig-default-on` 触发器（内核自己把亮度钉在 1，不存在抢时序）。并在写完后**读回真实状态**打两行日志：
+
+```
+LED ready t=… via=default-on trig=default-on br=1
+LED check t=… trig=default-on br=1
+```
+
+- 若 `via=default-on br=1` 且灯亮 → 收口完成
+- 若 `br=0` → 是极性/引脚问题（那就不是时序，改 DTS 的 `GPIO_ACTIVE_LOW`）
+- 若 `trig` 还是 `timer` → 触发器切换失败
+
+日志同时写 `/dev/kmsg` 和 `/dev/ttyS2`，所以串口一定能看到，不依赖 loglevel。
+
+**刷法与验收**：照常刷 `parameter.txt + boot.img + rootfs.img`；进系统后 `dmesg | grep "LED ready"` / `dmesg | grep "LED check"` 看那两行，蓝灯应常亮。

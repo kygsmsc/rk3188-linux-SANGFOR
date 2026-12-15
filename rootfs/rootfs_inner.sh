@@ -463,21 +463,55 @@ systemctl enable tty-selftest.service 2>/dev/null || true
 # 好处：闪烁在内核里做，用户态进程不参与、不占 CPU、也不用 shell 循环。
 cat > /usr/local/sbin/led-status.sh << 'LEDS'
 #!/bin/sh
+# 第 184 轮 d：修"闪 60 次后不是常亮而是灭掉"。
+#
+# 上一版的收尾是 `echo none > trigger` 再 `echo 1 > brightness`。
+# 实测（ttl-184）：闪完 60 次蓝灯直接灭了 —— 说明"取消触发器"那一下
+# 把亮度清成了 0，而我们随后手写的那一次亮度没顶住（LED 子系统的亮度
+# 更新是走延迟 work 的，先后顺序并不保证）。
+#
+# 这一版改成内核自己的"常亮"触发器（ledtrig-default-on）：由内核把亮度
+# 钉在 1，不跟手工写亮度抢时序。写 1 秒后**读回真实状态**打日志，
+# 万一是极性/触发器的问题，下次日志里就能直接看出来。
 B=/sys/class/leds/adesk:blue:status
 R=/sys/class/leds/adesk:red:power
 [ -d "$B" ] || exit 0
+
+say() {
+    echo "LED $*" > /dev/kmsg 2>/dev/null
+    echo "LED $*" > /dev/ttyS2 2>/dev/null
+}
+br() { cat "$B/brightness" 2>/dev/null; }
+tr() { cat "$B/trigger" 2>/dev/null; }
+
 # 电源灯（红）开机即亮，与 DTS 的 default-state="on" 同向；写一次兜底
 [ -w "$R/brightness" ] && echo 1 > "$R/brightness" 2>/dev/null
-# 蓝灯：挂 1Hz 定时器触发（内核闪，不走用户态）
+
+# 蓝灯：先清干净，再挂 1Hz 定时器触发（内核闪，不走用户态）
+echo none > "$B/trigger" 2>/dev/null
 if echo timer > "$B/trigger" 2>/dev/null; then
     echo 500 > "$B/delay_on"  2>/dev/null
     echo 500 > "$B/delay_off" 2>/dev/null
+    say "blink-start t=$(cut -d. -f1 /proc/uptime 2>/dev/null) trig=$(tr)"
     sleep 60
 fi
-# 就绪：取消触发，交回手动亮度，常亮
-echo none > "$B/trigger" 2>/dev/null
-echo 1    > "$B/brightness" 2>/dev/null
-echo "LED-READY t=$(cut -d. -f1 /proc/uptime 2>/dev/null)" > /dev/kmsg 2>/dev/null
+
+# 就绪：交给内核常亮触发器（不再手写亮度抢时序）
+echo default-on > "$B/trigger" 2>/dev/null
+sleep 1
+if [ "$(br)" != "1" ]; then
+    # 兜底：老写法（清触发 + 手写亮度），也被读回记录下来
+    effect=none
+    echo none > "$B/trigger" 2>/dev/null
+    echo 1    > "$B/brightness" 2>/dev/null
+    sleep 1
+else
+    effect=default-on
+fi
+say "ready t=$(cut -d. -f1 /proc/uptime 2>/dev/null) via=$effect trig=$(tr) br=$(br)"
+# 再过 2 秒复读一次，专门抓"被延迟 work 又改回 0"的竞态
+sleep 2
+say "check t=$(cut -d. -f1 /proc/uptime 2>/dev/null) trig=$(tr) br=$(br)"
 exit 0
 LEDS
 chmod +x /usr/local/sbin/led-status.sh
