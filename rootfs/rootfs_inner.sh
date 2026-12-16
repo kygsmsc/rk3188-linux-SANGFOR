@@ -327,7 +327,7 @@ cat > /etc/tmpfiles.d/tmp-clean.conf << 'TCONF'
 d /tmp 1777 root root 3d
 TCONF
 
-# ---- ：低内存机器的内核参数（含 vm.swappiness）----
+# ---- 低内存机器的内核参数（含 vm.swappiness）----
 # 默认 dirty_ratio=20%（1GB 上就是 200MB）意味着一口气攒 200MB 脏页再刷，
 # eMMC 写入带宽只有几十 MB/s，攒得越多、刷的时候卡得越久（表现为整机顿一下）。
 # 压到 10%/5% 让写盘更平滑；vfs_cache_pressure=50 让 dentry/inode 缓存留久一点，
@@ -340,7 +340,7 @@ vm.vfs_cache_pressure = 50
 vm.swappiness = 100
 SYSCTL
 
-# ---- ：开机 40s 打一行性能快照（ASCII，走 printk）----
+# ---- 开机 40s 打一行性能快照（ASCII，走 printk）----
 # 用户 实机反馈"同样的软件比 hi3798mv100 卡得多"。这类问题不能靠猜：
 # 先把 CPU 实际频率（是否真在 1.608GHz）、governor、温度、可用内存、负载
 # 一次性钉在 dmesg 里，下一轮拿这一行就能判断是频率没上去、还是内存/IO 顶住了。
@@ -363,6 +363,12 @@ ma=$(awk '/^MemAvailable:/{printf "%d", $2/1024}' /proc/meminfo 2>/dev/null)
 sw=$(awk '/^SwapTotal:/{printf "%d", $2/1024}' /proc/meminfo 2>/dev/null)
 la=$(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null | tr ' ' '/')
 echo "PERF cpus=$n freqMHz=[$f ] gov=${gov:-none} temp=${t:-?} memavailMB=${ma:-?} swapMB=${sw:-?} load=$la" > /dev/kmsg 2>/dev/null
+# 屏上日志链路的一次性状态（构建产物是否真的把回放单元跑起来了）
+cb=$(systemctl is-active console-bootlog.service 2>/dev/null || true)
+ce=$(systemctl is-enabled console-bootlog.service 2>/dev/null || true)
+cv=$(systemctl is-active console-log-verify.service 2>/dev/null || true)
+dclk=$(awk '$1=="dclk_lcdc0"{print $2; exit}' /sys/kernel/debug/clk/clk_summary 2>/dev/null)
+echo "CBSTATE bootlog=${cb:-?}/${ce:-?} verify=${cv:-?} dclk=${dclk:-na}" > /dev/kmsg 2>/dev/null
 exit 0
 PERFSNAP
 chmod +x /usr/local/sbin/perf-snapshot.sh
@@ -382,7 +388,7 @@ WantedBy=multi-user.target
 PERFUNIT
 systemctl enable perf-snapshot.service 2>/dev/null || true
 
-# ---- ：启动心跳（ttyS2）+ 硬件看门狗 ----
+# ---- 启动心跳（ttyS2）+ 硬件看门狗 ----
 # 实机：5 次冷启动卡 2 次（7.28s 在 USB 枚举、9.76s 在 ms7210 第二遍 program），
 # 而且卡住时串口一行都不再出 —— 机器要么真死、要么 printk 的 console_lock 被抱死。
 # 这两件事只能靠"打点"和"硬狗"解决，不能再猜：
@@ -433,7 +439,7 @@ RuntimeWatchdogSec=30s
 RebootWatchdogSec=5min
 WDCNF
 
-# ---- ：关掉 Ubuntu 基础镜像里与桌面/自动更新相关的后台常驻项 ----
+# ---- 关掉 Ubuntu 基础镜像里与桌面/自动更新相关的后台常驻项 ----
 # 这台机器是瘦终端 + NAS，snapd / 自动更新 / motd 拉取这些在 1GB 上纯属噪音：
 # 它们会在开机后抢 IO 和 CPU，是"卡"的体感来源之一。统一 mask（不存在就跳过），
 # 要恢复：systemctl unmask <名字>。
@@ -641,7 +647,7 @@ WantedBy=multi-user.target
 SVC
 systemctl enable led-status.service 2>/dev/null || true
 
-# ---- ：短按 / 双击 / 长按 的电源键策略 ----
+# ---- 短按 / 双击 / 长按 的电源键策略 ----
 # systemd-logind 默认把"短按电源键"直接 poweroff，与用户要的"短按无反应"冲突，
 # 所以先把 logind 这边的三个 Handle*Key 关掉，改由 powerkeyd.sh 统一处理：
 #   短按一次 = 什么都不做；1.5s 内两次 = 关机；按住 ≥5s = 热重启。
@@ -911,7 +917,7 @@ systemctl disable tmp.mount 2>/dev/null || true
 rm -f /etc/systemd/system/local-fs.target.wants/tmp.mount 2>/dev/null || true
 systemctl set-default multi-user.target 2>/dev/null || true
 systemctl enable serial-getty@ttyS2.service 2>/dev/null || true
-# ---- ：HDMI 上也要有登录口 ----
+# ---- HDMI 上也要有登录口 ----
 # 开了 CONFIG_FRAMEBUFFER_CONSOLE 之后 /dev/tty1 就是"屏幕上的那个虚拟终端"，
 # 插上 USB 键盘即可在这儿登录（鼠标由 usbhid 直接识别，见 A9 测试步骤）。
 # systemd 的 getty 模板会自动生成 tty1 实例，这里显式 enable 一次，别赌自动生成。
@@ -965,7 +971,20 @@ wait_disp() {
     return 1
 }
 
-[ -c /dev/tty1 ] || exit 0
+# 服务到底有没有被 systemd 拉起：先留一条痕迹，任何分支都会进 dmesg。
+echo "CBLOG unit cmd=$cmd t=$(cut -d. -f1 /proc/uptime)s" > /dev/kmsg 2>/dev/null
+
+# 服务排在 getty 之前，正常/dev/tty1 已存在；万一 devtmpfs 还没建好节点，
+# 等最多 10s。早期这里直接 exit 0，会把"没回放"伪装成"服务没跑"。
+i=0
+while [ ! -c /dev/tty1 ] && [ "$i" -lt 10 ]; do
+    sleep 1
+    i=$((i + 1))
+done
+if [ ! -c /dev/tty1 ]; then
+    echo "CBLOG no /dev/tty1 after ${i}s, skip" > /dev/kmsg 2>/dev/null
+    exit 0
+fi
 
 if [ "$cmd" = "verify" ]; then
     if [ ! -r /dev/vcs1 ]; then
@@ -1543,7 +1562,7 @@ else
   echo "ℹ️  SERIAL_ONLY=no：保留网络栈（若 systemd-resolved 不 ready，串口 getty 会被压住）"
 fi
 
-# ---- ：不论文本怎么走，最后都把 tty1 的 agetty 落到"真的会跑"的状态 ----
+# ---- 不论文本怎么走，最后都把 tty1 的 agetty 落到"真的会跑"的状态 ----
 # ① 若历史构建留下 getty@tty1 -> /dev/null 的掩码链接，先删掉；
 # ② unmask 一遍（幂等）；③ enable 进 getty.target.wants。
 # 判据（实机上要看得到）：systemctl status getty@tty1 => enabled / active (running)。

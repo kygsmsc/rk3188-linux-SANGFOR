@@ -38,7 +38,7 @@ diff -ruN a/drivers/video/ms7210/Makefile b/drivers/video/ms7210/Makefile
 diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 --- a/drivers/video/ms7210/ms7210.c	1970-01-01 07:30:00.000000000 +0730
 +++ b/drivers/video/ms7210/ms7210.c	2026-12-16 14:00:00.000000000 +0800
-@@ -0,0 +1,2068 @@
+@@ -0,0 +1,2121 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * MacroSilicon MS7210 数字 RGB/YUV -> HDMI 发送芯片：只做 I2C 配置的板级驱动
@@ -950,6 +950,29 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +	return val & 0x10;
 +}
 +
++/*
++ * 等 CTS stable 的上升沿，语义照原厂轮询线程（0xc06c31e0）：
++ *   stable 从 0 变 1 的那一刻，才整段再拉一次 program。
++ * 原厂是线程里一直轮询，不是开机后固定采一两个点；本驱动早期只采两次，
++ * 实机出现过两种相反的情况：
++ *   A. 第一次采到 stable、550ms 后再采却掉了 —— 采样时机错过上升沿；
++ *   B. 第一次没 stable、之后一直没 stable —— 再也没有人做第二遍 program，屏一直黑。
++ * 这里改成有界轮询：命中上升沿就返回"已等了多少毫秒"，始终没稳返回 -1。
++ */
++static int ms7210_wait_cts_stable(struct ms7210 *ms, unsigned int step_ms,
++				  unsigned int max_ms)
++{
++	unsigned int waited = 0;
++
++	while (waited <= max_ms) {
++		if (ms7210_hdmi_tx_shell_timing_stable(ms))
++			return (int)waited;
++		msleep(step_ms);
++		waited += step_ms;
++	}
++	return -1;
++}
++
 +static void ms7210_hdmi_tx_hdcp_enable(struct ms7210 *ms, bool enable)
 +{
 +	if (enable) {
@@ -1682,23 +1705,38 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +	struct ms7210 *ms = container_of(to_delayed_work(work),
 +					 struct ms7210, bringup_work);
 +	struct device *dev = &ms->i2c->dev;
-+	int stable;
++	int stable_ms;
 +
 +	dev_info(dev, "ms7210: display pipeline up (power_on -> board pins -> program)\n");
 +	ms7210_power_on(ms);
 +	ms7210_board_pins_init(ms);
 +	ms7210_program(ms);
 +
-+	/* 判稳：DVIN 已量到行总/行有效；原厂只在 stable 时整段再拉一次 */
-+	msleep(150);
-+	stable = ms7210_hdmi_tx_shell_timing_stable(ms);
-+	if (!stable) {
-+		msleep(400);
-+		stable = ms7210_hdmi_tx_shell_timing_stable(ms);
-+	}
-+	dev_info(dev, "ms7210: DVIN input timing stable=%d\n", stable);
-+	if (stable)
++	/*
++	 * 判稳：CTS stable 的上升沿才做第二遍 program（原厂轮询线程的语义）。
++	 * 2s 内没等到上升沿，就把 PHY 断电重来一次再等 2s；仍然没有，
++	 * 最后无条件再拉一遍 program —— 屏亮不亮取决于输入时钟，
++	 * 但至少不会像早期那样"没人再动它、屏永远黑"。
++	 */
++	stable_ms = ms7210_wait_cts_stable(ms, 50, 2000);
++	if (stable_ms < 0) {
++		dev_warn(dev, "ms7210: TX CTS not stable in 2000ms, power-cycle PHY, reprogram\n");
++		ms7210_hdmi_tx_phy_power_enable(ms, false);
++		msleep(30);
 +		ms7210_program(ms);
++		stable_ms = ms7210_wait_cts_stable(ms, 50, 2000);
++	}
++	if (stable_ms >= 0) {
++		dev_info(dev, "ms7210: TX CTS stable after %dms, program once more\n",
++			 stable_ms);
++		ms7210_program(ms);
++		msleep(50);
++		dev_info(dev, "ms7210: TX CTS after second program=%s\n",
++			 ms7210_hdmi_tx_shell_timing_stable(ms) ? "stable" : "not-stable");
++	} else {
++		dev_err(dev, "ms7210: TX CTS never stable, program as-is and give up waiting\n");
++		ms7210_program(ms);
++	}
 +
 +	schedule_delayed_work(&ms->swing_work, msecs_to_jiffies(ms7210_ms_to_swing()));
 +#ifdef CONFIG_FRAMEBUFFER_CONSOLE
@@ -1908,6 +1946,21 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +	unsigned int r3 = 0, r1000 = 0, r1281 = 0, r51d = 0, r502 = 0;
 +	unsigned int v0, v1, v2, fraw = 0, freq, ok;
 +
++	/*
++	 * TX 侧 CTS 没锁就没有 TMDS 输出，屏是全黑的 —— 这种"黑"和"输入时序错"
++	 * 在 DVIN 读数上几乎一样（ch0/ch2 都对），所以自检必须先看 CTS，
++	 * 掉了就断电重来 PHY 并重拉 program，而不是只判 DVIN。
++	 */
++	if (!ms7210_hdmi_tx_shell_timing_stable(ms)) {
++		dev_warn(dev, "ms7210: selfcheck sees TX CTS lost, power-cycle PHY\n");
++		ms7210_hdmi_tx_phy_power_enable(ms, false);
++		msleep(30);
++		ms7210_program(ms);
++		dev_info(dev, "ms7210: selfcheck TX CTS after recovery=%s\n",
++			 ms7210_wait_cts_stable(ms, 50, 1000) >= 0 ? "stable" :
++			 "not-stable");
++	}
++
 +	ms7210_read(ms, 0x0003, &r3);
 +	ms7210_read(ms, 0x1000, &r1000);
 +	ms7210_read(ms, 0x1281, &r1281);
@@ -2107,7 +2160,6 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +MODULE_AUTHOR("rk3188-adesk-std board port");
 +MODULE_DESCRIPTION("MacroSilicon MS7210 HDMI transmitter (I2C config only)");
 +MODULE_LICENSE("GPL");
-
 --- a/drivers/video/ms7210/ms7210.h	1970-01-01 07:30:00.000000000 +0730
 +++ b/drivers/video/ms7210/ms7210.h	2026-12-16 14:00:00.000000000 +0800
 @@ -0,0 +1,263 @@
