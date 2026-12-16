@@ -363,7 +363,7 @@ ma=$(awk '/^MemAvailable:/{printf "%d", $2/1024}' /proc/meminfo 2>/dev/null)
 sw=$(awk '/^SwapTotal:/{printf "%d", $2/1024}' /proc/meminfo 2>/dev/null)
 la=$(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null | tr ' ' '/')
 echo "PERF cpus=$n freqMHz=[$f ] gov=${gov:-none} temp=${t:-?} memavailMB=${ma:-?} swapMB=${sw:-?} load=$la" > /dev/kmsg 2>/dev/null
-# 屏上日志链路的一次性状态（构建产物是否真的把回放单元跑起来了）
+# one-shot console path state (did systemd really run the replay units)
 cb=$(systemctl is-active console-bootlog.service 2>/dev/null || true)
 ce=$(systemctl is-enabled console-bootlog.service 2>/dev/null || true)
 cv=$(systemctl is-active console-log-verify.service 2>/dev/null || true)
@@ -971,11 +971,11 @@ wait_disp() {
     return 1
 }
 
-# 服务到底有没有被 systemd 拉起：先留一条痕迹，任何分支都会进 dmesg。
+# prove the unit was started by systemd: one trace line, hits every branch.
 echo "CBLOG unit cmd=$cmd t=$(cut -d. -f1 /proc/uptime)s" > /dev/kmsg 2>/dev/null
 
-# 服务排在 getty 之前，正常/dev/tty1 已存在；万一 devtmpfs 还没建好节点，
-# 等最多 10s。早期这里直接 exit 0，会把"没回放"伪装成"服务没跑"。
+# unit runs before getty, so /dev/tty1 is normally there; if devtmpfs has not
+# created the node yet, wait up to 10s instead of exiting silently.
 i=0
 while [ ! -c /dev/tty1 ] && [ "$i" -lt 10 ]; do
     sleep 1
