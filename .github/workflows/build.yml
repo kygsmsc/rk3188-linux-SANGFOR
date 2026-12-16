@@ -1267,6 +1267,11 @@ jobs:
             fail.append('console-bootlog 没有 Before=getty@tty1.service（登录提示会先占屏）')
         if '> /dev/tty1' not in src:
             fail.append('回放没有写到 /dev/tty1')
+        # 192：屏幕上的日志被 agetty 清掉的修法必须落盘 ——
+        # 自己重置 ExecStart 并显式带 --noclear，且 getty 退出时不释放 VT。
+        for key in ('--noclear', 'TTYVTDisallocate=no', 'ExecStart=-/sbin/agetty'):
+            if key not in src:
+                fail.append('getty drop-in 缺 %s（192 的屏幕日志会被清掉）' % key)
         # 191：内核自己就是这块屏的控制台了（console=tty0），再把 dmesg 镜像一遍
         # 会让每行日志在屏上出现两次。console-tail 只留作应急文件，不许 enable。
         for L in src.split('\n'):
