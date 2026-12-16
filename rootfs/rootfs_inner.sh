@@ -946,6 +946,7 @@ LINES=$(dmesg 2>/dev/null | wc -l)
     echo "============ 启动日志（从 boot 起，共 ${LINES} 行）============"
     dmesg 2>/dev/null
     echo "============ 以上为启动日志 · 下面可以登录 ============"
+    echo "（屏上只留最后一屏；Shift+PgUp 往上翻历史，Shift+PgDn 翻回来）"
 } > /dev/tty1 2>/dev/null
 echo "CBLOG 已回放 ${LINES} 行到 tty1" > /dev/kmsg 2>/dev/null
 exit 0
@@ -970,11 +971,30 @@ CBUNIT
 systemctl enable console-bootlog.service 2>/dev/null || true
 
 # 让 getty@tty1 排在回放之后（否则 agetty 的提示先占屏、日志再糊上来）
+# 191 实机暴露：回放确实写了 327 行（dmesg 里 CBLOG 有记录），屏上却只剩 login ——
+# 回放与 agetty 走的是同一条 /dev/tty1，提示能显示说明通道没问题，
+# 那就只能是 agetty 起来时把屏清了。所以 192 在这里把两件事钉死：
+#   ① ExecStart 显式带 --noclear：不同发行版自带单元里加没加这一项不可靠，
+#      我们自己在 drop-in 里重置 ExecStart 并写清楚（空 ExecStart= 是"清空原值"的语法）；
+#   ② TTYVTDisallocate=no：getty 退出时不要释放这个 VT，否则换 VT/重登会把日志冲掉。
 mkdir -p /etc/systemd/system/getty@tty1.service.d
+if [ -x /sbin/agetty ]; then
+cat > /etc/systemd/system/getty@tty1.service.d/10-after-bootlog.conf << 'GETTYDROP'
+[Unit]
+After=console-bootlog.service
+
+[Service]
+TTYVTDisallocate=no
+ExecStart=
+ExecStart=-/sbin/agetty -o '-p -- \\u' --noclear --keep-baud 115200,38400,9600 %I $TERM
+GETTYDROP
+else
 cat > /etc/systemd/system/getty@tty1.service.d/10-after-bootlog.conf << 'GETTYDROP'
 [Unit]
 After=console-bootlog.service
 GETTYDROP
+echo "  ⚠ 没找到 /sbin/agetty：只写了排序，--noclear 靠发行版自带单元（不保证）"
+fi
 
 # ---- 190/191：console-tail 降级为"应急文件"，默认不启用 ----
 # 190 时 CMDLINE 里没有 console=tty0，内核 printk 根本不进 vt1，只能靠
