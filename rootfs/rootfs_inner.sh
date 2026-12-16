@@ -340,91 +340,17 @@ vm.vfs_cache_pressure = 50
 vm.swappiness = 100
 SYSCTL
 
-# ---- 开机 40s 打一行性能快照（ASCII，走 printk）----
-# 用户 实机反馈"同样的软件比 hi3798mv100 卡得多"。这类问题不能靠猜：
-# 先把 CPU 实际频率（是否真在 1.608GHz）、governor、温度、可用内存、负载
-# 一次性钉在 dmesg 里，下一轮拿这一行就能判断是频率没上去、还是内存/IO 顶住了。
-cat > /usr/local/sbin/perf-snapshot.sh << 'PERFSNAP'
-#!/bin/sh
-# one ASCII perf line into kmsg 40s after boot.
-sleep 40
-n=$(nproc 2>/dev/null || echo 4)
-f=""
-i=0
-while [ "$i" -lt "$n" ]; do
-    cur=$(cat "/sys/devices/system/cpu/cpu$i/cpufreq/scaling_cur_freq" 2>/dev/null)
-    if [ -n "$cur" ]; then f="$f $((cur / 1000))"; else f="$f ?"; fi
-    i=$((i + 1))
-done
-gov=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null)
-t=$(cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null)
-[ -n "$t" ] && t="$((t / 1000))C"
-ma=$(awk '/^MemAvailable:/{printf "%d", $2/1024}' /proc/meminfo 2>/dev/null)
-sw=$(awk '/^SwapTotal:/{printf "%d", $2/1024}' /proc/meminfo 2>/dev/null)
-la=$(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null | tr ' ' '/')
-echo "PERF cpus=$n freqMHz=[$f ] gov=${gov:-none} temp=${t:-?} memavailMB=${ma:-?} swapMB=${sw:-?} load=$la" > /dev/kmsg 2>/dev/null
-# one-shot console path state (did systemd really run the replay units)
-cb=$(systemctl is-active console-bootlog.service 2>/dev/null || true)
-ce=$(systemctl is-enabled console-bootlog.service 2>/dev/null || true)
-cv=$(systemctl is-active console-log-verify.service 2>/dev/null || true)
-dclk=$(awk '$1=="dclk_lcdc0"{print $2; exit}' /sys/kernel/debug/clk/clk_summary 2>/dev/null)
-echo "CBSTATE bootlog=${cb:-?}/${ce:-?} verify=${cv:-?} dclk=${dclk:-na}" > /dev/kmsg 2>/dev/null
-exit 0
-PERFSNAP
-chmod +x /usr/local/sbin/perf-snapshot.sh
+# ---- 块设备 IO 调度 ----
+# eMMC 是这片板唯一的持久存储，mq-deadline 的多队列排序在单卡、无并发争抢时
+# 只有开销没有收益：调度改成 none（谁提交谁排队，直接下发），顺带把预读拉到
+# 512KB，小文件读与顺序读都更顺。mmcblk* 只命中 eMMC，U 盘等不受影响。
+cat > /etc/udev/rules.d/99-io-sched.rules << 'IORULE'
+ACTION=="add|change", KERNEL=="mmcblk*", ATTR{queue/scheduler}="none", ATTR{queue/read_ahead_kb}="512"
+IORULE
 
-cat > /etc/systemd/system/perf-snapshot.service << 'PERFUNIT'
-[Unit]
-Description=Perf snapshot: one ASCII line into kmsg 40s after boot
-After=multi-user.target
-
-[Service]
-Type=oneshot
-ExecStart=/usr/local/sbin/perf-snapshot.sh
-TimeoutStartSec=120
-
-[Install]
-WantedBy=multi-user.target
-PERFUNIT
-systemctl enable perf-snapshot.service 2>/dev/null || true
-
-# ---- 启动心跳（ttyS2）+ 硬件看门狗 ----
-# 实机：5 次冷启动卡 2 次（7.28s 在 USB 枚举、9.76s 在 ms7210 第二遍 program），
-# 而且卡住时串口一行都不再出 —— 机器要么真死、要么 printk 的 console_lock 被抱死。
-# 这两件事只能靠"打点"和"硬狗"解决，不能再猜：
-#   ① 心跳走 /dev/ttyS2（tty 层，不经 printk / console_lock），每 0.5s 一行 HB <uptime>，
-#      卡在哪就精确到 0.5s；若 printk 被抱死而 tty 还活，HB 会继续走 —— 一眼区分两种死法。
-#   ② 硬件看门狗（dw_wdt）：systemd 每半周期喂一次，30s 没喂就复位整机，不用再拔电。
-cat > /usr/local/sbin/boot-heartbeat.sh << 'HB'
-#!/bin/sh
-# heartbeat to the serial tty (bypasses printk/console_lock), 0.5s step, 30s.
-[ -c /dev/ttyS2 ] || exit 0
-i=0
-while [ "$i" -lt 60 ]; do
-    read -r up _rest < /proc/uptime
-    echo "HB $up" > /dev/ttyS2 2>/dev/null
-    i=$((i + 1))
-    sleep 0.5
-done
-exit 0
-HB
-chmod +x /usr/local/sbin/boot-heartbeat.sh
-
-cat > /etc/systemd/system/boot-heartbeat.service << 'HBUNIT'
-[Unit]
-Description=Boot heartbeat: one HB line on ttyS2 every 0.5s for 30s (temporary, 195)
-DefaultDependencies=no
-Before=sysinit.target
-
-[Service]
-Type=simple
-ExecStart=/usr/local/sbin/boot-heartbeat.sh
-TimeoutStartSec=0
-
-[Install]
-WantedBy=sysinit.target
-HBUNIT
-systemctl enable boot-heartbeat.service 2>/dev/null || true
+# ---- 硬件看门狗（dw_wdt）----
+# 正常运行时的兜底：systemd 每半周期喂一次，30s 没喂就复位整机，
+# 卡死不用再拔电；不需要就 systemctl stop 或把 RuntimeWatchdogSec 去掉。
 
 # 看门狗设备：内核给的是 /dev/watchdog0，systemd 只认 /dev/watchdog，用 udev 补个链接。
 cat > /etc/udev/rules.d/99-watchdog.rules << 'WDRULE'
@@ -647,10 +573,10 @@ WantedBy=multi-user.target
 SVC
 systemctl enable led-status.service 2>/dev/null || true
 
-# ---- 短按 / 双击 / 长按 的电源键策略 ----
+# ---- 电源键策略（短按无动作 / 双击关机 / 长按交给 PMIC 硬件）----
 # systemd-logind 默认把"短按电源键"直接 poweroff，与用户要的"短按无反应"冲突，
-# 所以先把 logind 这边的三个 Handle*Key 关掉，改由 powerkeyd.sh 统一处理：
-#   短按一次 = 什么都不做；1.5s 内两次 = 关机；按住 ≥5s = 热重启。
+# 所以先把 logind 这边的 Handle*Key 关掉，改由 powerkeyd.sh 统一处理：
+#   短按一次 = 什么都不做；1.5s 内两次 = 关机；按住 ≈10s 由 RK808 硬件关机/复位。
 mkdir -p /etc/systemd/logind.conf.d
 cat > /etc/systemd/logind.conf.d/50-powerkey.conf << 'LOGIND'
 [Login]
@@ -663,35 +589,40 @@ LOGIND
 
 cat > /usr/local/sbin/powerkeyd.sh << 'PKD'
 #!/bin/sh
-# 电源键策略（事件源：内核 rk8xx-pwrkey → EV_KEY/KEY_POWER=116）
-#   短按一次        → 无动作（用户要求"登录后短按无反应"）
-#   1.5s 内两次短按 → 关机（红蓝随断电全灭）
-#   按住 >=5s       → 热重启（systemctl reboot）
-# 事件结构（armhf 32 位内核）：16 字节
-#   0-3 tv_sec / 4-7 tv_usec / 8-9 type / 10-11 code / 12-15 value(小端 s32)
+# 电源键策略（事件源：内核 adesk-pwrkey -> EV_KEY/KEY_POWER=116）
+#   短按一次        -> 无动作（只记一行 PWRKEY）
+#   1.5s 内两次短按 -> 关机（DEV_OFF，红蓝随断电全灭，短按可再开机）
+#   按住 >=10s      -> RK808 芯片内部的硬件关机/复位，软件关不掉，这里不判
+#
+# 内核只会给出"按下"这一个沿：RK808 只有锁存的 PWRON 状态位，没有松开中断，
+# 驱动补的抬起沿是固定 250ms 后到。所以双击必须用两次"按下"的间隔来判，
+# 不能像以前那样"按下后等 5s 看有没有释放"来判长按。
 say() { echo "PWRKEY $*" > /dev/kmsg 2>/dev/null; }
 EV=""
-for d in /sys/class/input/event*; do
-    [ -r "$d/device/name" ] || continue
-    n=$(cat "$d/device/name" 2>/dev/null)
-    case "$n" in
-        *rk8xx*|*pwrkey*|*Power\ Button*) EV="/dev/input/${d##*/}"; break;;
-    esac
+i=0
+while [ "$i" -lt 30 ]; do
+    for d in /sys/class/input/event*; do
+        [ -r "$d/device/name" ] || continue
+        n=$(cat "$d/device/name" 2>/dev/null)
+        case "$n" in
+            *pwrkey*|*Power\ Button*) EV="/dev/input/${d##*/}"; break;;
+        esac
+    done
+    [ -n "$EV" ] && break
+    i=$(( i + 1 ))
+    sleep 1
 done
-[ -n "$EV" ] || { say "no rk8xx pwrkey device, policy inactive"; exit 0; }
-# 关键：设备只 open 一次，之后所有读都走这同一个 fd（fd 3）。
-# 如果每次 dd 都重新 open/close，两次 open 之间的事件会被内核丢掉，
-# "快速双按"的第二下就正好可能掉在这个缝里。
+[ -n "$EV" ] || { say "no pwrkey input device after 30s, policy inactive"; exit 0; }
+# 设备只 open 一次，之后所有读都走同一个 fd（fd 3）：每次 dd 都重新 open/close
+# 会把两次 open 之间的事件丢掉，快速双击的第二下就正好掉在这个缝里。
 exec 3<"$EV" || { say "cannot open $EV"; exit 1; }
 say "takeover $EV ($(cat "/sys/class/input/${EV##*/}/device/name" 2>/dev/null))"
 
 parse() {
     set -- $(od -An -tu1 -v "$1" | tr -s ' ' '\n' | sed '/^$/d')
     [ $# -ge 16 ] || return 1
-    # 1 基下标：type 低字节=第 9 项、code 低字节=第 11 项、value 低字节=第 13 项
-    # （struct input_event 16 字节：tv_sec 1-4 / tv_usec 5-8 / type 9-10 / code 11-12 / value 13-16）
-    # 注意：必须写 ${13}/${14}/${15}，写 $13 会被 POSIX shell 解析成 ${1}3
-    # （= 参数1 拼上字符 "3"），数值会变成 328707 这种鬼东西。
+    # struct input_event 16 字节（armhf）：type 低字节=第 9 项、code 低字节=第 11 项、
+    # value 低字节=第 13 项。必须写 ${13}/${14}/${15}，写 $13 会被解析成 ${1}3。
     E_TYPE=${9}
     E_CODE=${11}
     E_VAL=$(( ${13} + ${14} * 256 + ${15} * 65536 ))
@@ -702,7 +633,6 @@ last=0
 while :; do
     timeout 5 dd bs=16 count=1 of=/tmp/.pkev <&3 2>/dev/null
     if [ $? -ne 0 ]; then
-        # 15 秒内一条事件都没有：不是长按，是被别的读取方抢走了 / 或设备消失
         sleep 1
         continue
     fi
@@ -719,14 +649,7 @@ while :; do
         systemctl poweroff
         continue
     fi
-    # 按住判定：按下后再等 5s 有没有"释放"事件；超时 = 长按
-    timeout 5 dd bs=16 count=1 of=/tmp/.pkre <&3 2>/dev/null
-    if [ $? -ne 0 ]; then
-        say "held >=5s -> reboot"
-        systemctl reboot
-        sleep 3
-        continue
-    fi
+    say "short press t=${t}s -> no action"
     last=$t
 done
 PKD
@@ -734,7 +657,7 @@ chmod +x /usr/local/sbin/powerkeyd.sh
 
 cat > /etc/systemd/system/powerkeyd.service << 'PKSVC'
 [Unit]
-Description=Power key policy (ignore short / double-click poweroff / hold 5s reboot)
+Description=Power key policy (short ignored, double-click poweroff, hold handled by PMIC)
 After=multi-user.target
 [Service]
 Type=simple

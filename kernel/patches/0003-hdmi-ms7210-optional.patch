@@ -37,7 +37,7 @@ diff -ruN a/drivers/video/ms7210/Makefile b/drivers/video/ms7210/Makefile
 +obj-y += ms7210.o
 diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 --- a/drivers/video/ms7210/ms7210.c	1970-01-01 07:30:00.000000000 +0730
-+++ b/drivers/video/ms7210/ms7210.c	2026-12-16 14:00:00.000000000 +0800
++++ b/drivers/video/ms7210/ms7210.c	2026-12-16 16:45:00.000000000 +0800
 @@ -0,0 +1,2121 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
@@ -1359,11 +1359,11 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +
 +static void ms7210_dvin_init(struct ms7210 *ms)
 +{
-+	ms->cs_mode = DVIN_CS_MODE_RGB; // TODO: from dts
++	ms->cs_mode = DVIN_CS_MODE_RGB;
 +	ms->bw_mode = DVIN_BW_MODE_16_20_24BIT;
 +	ms->sq_mode = DVIN_SQ_MODE_NONSEQ;
 +	ms->dr_mode = DVIN_DR_MODE_SDR;
-+	ms->sy_mode = DVIN_SY_MODE_HSVSDE; // TODO: from dts
++	ms->sy_mode = DVIN_SY_MODE_HSVSDE;
 +
 +	ms7210_rc_freq_set(ms);
 +	ms7210_csc_config_input(ms);
@@ -1835,7 +1835,7 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +/*
 + * 往 VOP 正在扫的那块内存里刷 8 条彩条。
 + *
-+ * 【WC 映射为什么一个字节都没画上去】memremap(..., MEMREMAP_WC) 这条路：
++ * WC 映射为什么一个字节都没画上去memremap(..., MEMREMAP_WC) 这条路：
 + *   ARM 的 arch/arm/mm/ioremap.c 里 __arm_ioremap_pfn_caller() 有一道硬闸：
 + *       if (WARN_ON(memblock_is_map_memory(PFN_PHYS(pfn)) && mtype != MT_MEMORY_RW))
 + *               return NULL;
@@ -1844,7 +1844,7 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 + *   实机日志就是这一行：memremap 物理地址 90100000（3686400 字节）失败。
 + *   扫描地址 0x90100000 = DRAM 里 DRM 分配的那块 framebuffer，属于 RAM 段。
 + *
-+ * 【唯一合法的那条路】memremap(..., MEMREMAP_WB) → arch_memremap_wb()
++ * 唯一合法的那条路memremap(..., MEMREMAP_WB) → arch_memremap_wb()
 + *   → arch_ioremap_caller(..., MT_MEMORY_RW, ...) → 唯一能过上面那道闸的 mem_type，
 + *   返回一块可缓存的 vmap 别名。
 + *   代价：映射可缓存 ⇒ 脏行停在 L1/L2 里，而 VOP 是非一致性 master，直接从 DRAM 取。

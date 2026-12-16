@@ -50,10 +50,14 @@ rootfs 里不放任何硬件相关脚本。
 ## 构建与刷机
 
 1. 把整个仓库推到 GitHub，跑 `Build` workflow（`workflow_dispatch`）。
-2. 产物里有 `boot.img` / `rootfs.img` / `parameter.txt` / `boot-rescue.img`。
+2. 产物里有 `boot.img`（1080p60）/ `boot-720p.img`（720p60）/ `rootfs.img` /
+   `parameter.txt` / `boot-rescue.img`。两套 boot 用的是同一份内核与同一份
+   CMDLINE，只有 DTB 里的显示时序不同；`parameter.txt` 里没有分辨率开关。
 3. 用 RKDevTool（loader 模式）按 `parameter.txt` 的布局刷：`boot` 区刷 `boot.img`，
    `rootfs` 区刷 `rootfs.img`；第一次或改过分区时 `rootfs.img` 必须整段重刷。
 4. 救砖/进 shell：同一个 `boot.img` + `parameter-shell.txt`（`init=/bin/sh`）。
+5. 屏幕上出不来画面（电视/显示器不认 1080p）：把 `boot` 区换成 `boot-720p.img`
+   重刷这一行，其余不动。
 5. 完整步骤与校验点在 `docs/移植总纲.md`，刷完逐项验收看 `docs/验收与问题.md`。
 
 ---
@@ -67,9 +71,10 @@ rootfs 里不放任何硬件相关脚本。
 | USB 5V 供电 / FE2.1 七口 hub / OTG 直连 | 正常 | DTS `usb_5v`、`snps,host-init-delay-ms` + `0001` |
 | `poweroff` 写 `DEV_OFF` | 正常（板子在时保持断电，短按才回来） | `0001` 的 `SYS_OFF_MODE_POWER_OFF` |
 | 电源键冷启动门禁 | 正常 | `0001` + DTS `adesk,cold-boot-gate` |
+| 电源键进系统后可用 | 正常：短按无动作 / 1.5s 内双击关机 / 按住 ≈10s 由 PMIC 硬件关机 | `0001` 的 `adesk-pwrkey` cell + `drivers/input/misc/adesk-pwrkey.c` + `powerkeyd.sh` |
 | ES8316 音频 | 正常（8k～48k 全通，48k/16k 实测出声） | `0002` + DTS |
 | MS7210 HDMI | 正常：1080p60 / 148.5MHz，8.5s 亮屏，屏上是启动日志 + 登录口 | 主线 VOP + `rockchip_rgb` + `panel-dpi` + `0003` |
-| 硬件看门狗 / 串口心跳 | 正常 | DTS `&wdt` + `RuntimeWatchdogSec=30s` + `boot-heartbeat` |
+| 硬件看门狗 | 正常 | DTS `&wdt` + systemd `RuntimeWatchdogSec=30s`（不另设日志打点） |
 
-已知未解项（电源键进系统后无输入、极少数冷启动卡死、性能偏弱）见
+已知未解项（极少数冷启动卡死、性能偏弱）见
 `docs/验收与问题.md`。

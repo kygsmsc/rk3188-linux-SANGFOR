@@ -3,7 +3,7 @@
 # inspect_rk_img.sh — Rockchip RK3188 启动镜像格式体检脚本
 #
 # 用途：
-#   对比【原厂固件解出的 kernel/boot 镜像】与【本项目产物 boot.img】的头部格式，
+#   对比原厂固件解出的 kernel/boot 镜像与本项目产物 boot.img的头部格式，
 #   判断 loader 期望的封装结构（Android boot.img / Rockchip KRNL 封装 / 裸镜像），
 #   定位 “start_linux=====NNNNN 之后无 Starting kernel 行” 的封装修复依据。
 #
