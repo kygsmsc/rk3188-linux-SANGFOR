@@ -911,10 +911,12 @@ systemctl enable serial-getty@ttyS2.service 2>/dev/null || true
 systemctl enable getty@tty1.service 2>/dev/null \
   || ln -sf /lib/systemd/system/getty@.service /etc/systemd/system/getty.target.wants/getty@tty1.service 2>/dev/null || true
 
-# ---- 190：屏幕一通电就该看到"从 boot 起的日志"，而不是只有一个光标 ----
+# ---- 190/193：屏幕一通电就该看到"从 boot 起的日志"，而不是只有一个光标 ----
 # 物理事实（软件绕不过去）：这块屏要等三件事做完才有信号——
-#   VOP 出图（约 6s）→ DRM fbdev 注册 → MS7210 打开 TMDS（本机约 16s）。
-# 在那之前写进 vt1 的东西只躺在显存缓冲里，屏幕是黑的。所以：
+#   VOP 出图（约 6.5s）→ DRM fbdev 注册 → MS7210 打开 TMDS（193 起约 8.5s）。
+# 在那之前写进 vt1 的东西只躺在显存缓冲里，屏幕是黑的；0~6.5s 的早期内核日志
+# 在 HDMI 上不可能有画面（那时 MS7210 连 I2C 都还没配），只有 TTL 的 earlycon 有。
+# 所以：
 #   ① 等"显示通路点亮 + fbcon 接管"两个事件；
 #   ② 立刻把 dmesg 全量回放到 /dev/tty1（第一屏就是完整启动日志）；
 #   ③ 之后内核消息继续实时打到这块屏；
@@ -995,6 +997,56 @@ After=console-bootlog.service
 GETTYDROP
 echo "  ⚠ 没找到 /sbin/agetty：只写了排序，--noclear 靠发行版自带单元（不保证）"
 fi
+
+# ---- 193：屏上到底还剩什么，别靠猜，直接读屏幕内容 ----
+# 191 的实机事实：回放写了 327 行（dmesg 里 CBLOG 有记录），屏上却只剩提示符。
+# 查 agetty 源码（util-linux 2.39.3）得到的结论：带 --noclear 时它**不**发
+#   \033[r\033[H\033[J；reset_virtual_console() 只改 termios，不碰屏幕。
+# 而本机发版用的 getty@.service 本来就带 --noclear —— 也就是说"缺 --noclear"
+# 解释不了那次清屏。与其再猜是哪个环节清的，不如让机器自己读一次屏幕自证：
+#   /dev/vcs1 是 vt1 的文本快照（每格 1 字节），数一下非空白格就知道屏上有没字。
+#   有字 -> /dev/kmsg 记一行 CVLOG（下次 dmesg 就能看到，不用人盯屏）；
+#   基本空白 -> 补回最后一屏日志（只补一次，不动 tty 属性、不进登录流程）。
+cat > /usr/local/sbin/console-log-verify.sh << 'CVLOG'
+#!/bin/sh
+# 193：agetty 起来 5s 后核对 vt1 内容；被清了就补一屏回去。
+[ -c /dev/tty1 ] || exit 0
+if [ ! -r /dev/vcs1 ]; then
+    echo "CVLOG 没有 /dev/vcs1，跳过核对" > /dev/kmsg 2>/dev/null
+    exit 0
+fi
+sleep 5
+CNT=$(LC_ALL=C tr -d ' \000' < /dev/vcs1 2>/dev/null | wc -c | tr -d ' ')
+if [ "${CNT:-0}" -lt 200 ]; then
+    echo "CVLOG vt1 内容过少（${CNT:-0} 字符），补回最后一屏" > /dev/kmsg 2>/dev/null
+    {
+        echo ""
+        dmesg 2>/dev/null | tail -n 40
+        echo "============ 以上为启动日志的最后一屏 · Shift+PgUp 上翻历史 ============"
+    } > /dev/tty1 2>/dev/null
+else
+    echo "CVLOG vt1 有 ${CNT} 字符，启动日志在屏上" > /dev/kmsg 2>/dev/null
+fi
+exit 0
+CVLOG
+chmod +x /usr/local/sbin/console-log-verify.sh
+
+cat > /etc/systemd/system/console-log-verify.service << 'CVUNIT'
+[Unit]
+Description=HDMI 控制台：核对 vt1 是否还留着启动日志（被清了就补一屏）
+After=getty@tty1.service
+After=console-bootlog.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/console-log-verify.sh
+TimeoutStartSec=60
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+CVUNIT
+systemctl enable console-log-verify.service 2>/dev/null || true
 
 # ---- 190/191：console-tail 降级为"应急文件"，默认不启用 ----
 # 190 时 CMDLINE 里没有 console=tty0，内核 printk 根本不进 vt1，只能靠
