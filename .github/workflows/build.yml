@@ -476,7 +476,7 @@ jobs:
         #   但那两次卡死后来定位到 ms7210 第二遍 program 的 I2C 写（已修），
         #   与 tick 无关。真再出现卡死，先把 CONFIG_HZ 改回 100 做 A/B。
         # ========================================================
-        for sym in CONFIG_HZ_250 CONFIG_JUMP_LABEL CONFIG_CPU_FREQ_DEFAULT_GOV_PERFORMANCE CONFIG_SMP; do
+        for sym in CONFIG_HZ_250 CONFIG_JUMP_LABEL CONFIG_CPU_FREQ_DEFAULT_GOV_PERFORMANCE CONFIG_SMP CONFIG_SCHED_MC; do
           grep -q "^${sym}=y" .config || { echo "❌ ${sym} 未生效"; exit 1; }
           echo "  ✅ ${sym}=y"
         done
@@ -495,6 +495,28 @@ jobs:
         grep -q "^CONFIG_CMA_SIZE_MBYTES=64" .config \
           || { echo "❌ CONFIG_CMA_SIZE_MBYTES 不是 64（256 会白吃 192MB）"; exit 1; }
         echo "  ✅ CMA default = 64MB"
+
+        # ========================================================
+        # 内核侧性能三项：自解压 LZ4 / zram 内建 / 默认 BBR
+        # 共同点：都只动代码与默认值，不改命令行、不改分区、不改时序，
+        # 出问题都能靠"换回上一版 boot.img"整机回退。
+        # ========================================================
+        grep -q "^CONFIG_KERNEL_LZ4=y" .config \
+          || { echo "❌ 内核自解压不是 LZ4（GZIP 解压慢，冷启动更晚到登录）"; exit 1; }
+        if grep -q "^CONFIG_KERNEL_GZIP=y" .config; then
+          echo "❌ 内核自解压又回到 GZIP"; exit 1
+        fi
+        grep -q "^CONFIG_ZRAM=y" .config || { echo "❌ ZRAM 不是内建（模块加载失败就没 swap）"; exit 1; }
+        grep -q "^CONFIG_ZSMALLOC=y" .config || { echo "❌ ZSMALLOC 不是内建"; exit 1; }
+        grep -q "^CONFIG_CRYPTO_LZ4=y" .config || { echo "❌ CRYPTO_LZ4 不是内建（内建 zram 会找不到 lz4）"; exit 1; }
+        echo "  ✅ 内核 LZ4 自解压 + zram/zsmalloc/lz4 全部内建"
+        grep -q "^CONFIG_TCP_CONG_ADVANCED=y" .config || { echo "❌ TCP_CONG_ADVANCED 未开"; exit 1; }
+        grep -q "^CONFIG_TCP_CONG_BBR=y" .config || { echo "❌ 缺 BBR"; exit 1; }
+        grep -q "^CONFIG_TCP_CONG_CUBIC=y" .config \
+          || { echo "❌ CUBIC 被删了（要留着 sysctl 切回）"; exit 1; }
+        grep -q '^CONFIG_DEFAULT_TCP_CONG="bbr"' .config \
+          || { echo "❌ 默认拥塞控制不是 bbr"; exit 1; }
+        echo "  ✅ 默认拥塞控制 = bbr（cubic 保留可切回）"
         echo "  ✅ CONFIG_HZ=$(grep -m1 '^CONFIG_HZ=' .config | cut -d= -f2)"
 
         # ========================================================
@@ -1532,6 +1554,12 @@ jobs:
             fail.append('缺 99-io-sched.rules（IO 调度没改成 none）')
         if 'SIZE=768M' not in src:
             fail.append('zram 不是 768M（内存宽裕后应加大压缩 swap）')
+        if 'irq-affinity.service' not in src or 'smp_affinity' not in src:
+            fail.append('缺 irq-affinity（中断还全压在 CPU0）')
+        if 'noatime,commit=60' not in src:
+            fail.append('fstab 没加 commit=60（eMMC 每 5 秒刷一次盘）')
+        if 'MALLOC_ARENA_MAX=2' not in src:
+            fail.append('缺 MALLOC_ARENA_MAX=2（glibc arena 会白吃内存）')
         for key in ('KERNEL=="mmcblk*"', 'ATTR{queue/scheduler}="none"'):
             if key not in src:
                 fail.append('IO 调度规则缺 %s' % key)
