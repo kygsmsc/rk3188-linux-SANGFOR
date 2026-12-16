@@ -461,33 +461,40 @@ jobs:
         # ========================================================
         # 
         # 用户实际负载是 CWNAS，要的是吞吐和响应，不是待机功耗。
-        #   HZ=100：tick 少 -> 中断少 -> 更多算力留给应用（CFS 不靠 tick 调度）。
+        #   HZ=250：tick 4ms，唤醒/抢占的等待从 10ms 降到 4ms（见下）。
         #   JUMP_LABEL：热路径静态分支变成 nop。
         #   SLUB_DEBUG_ON / SLUB_STATS 关：这两个才是 slab 的真开销（见下）。
         #   governor=performance：钉在最高频，配合下面 vdd_cpu 放开后的
         #     1.608GHz，才是"发挥最大性能"。
-        #   注意：HZ=100 与 performance governor 不冲突——前者省的是中断，
-        #   后者保证频率不降，两者都是"把算力给应用"。
+        #   CMA 64M：帧缓冲只要 8MB，256MB 是白留（1080p 全屏双缓冲也用不完）。
         # ========================================================
-        #   注意：HZ 固定 100。原来那条"HZ=100 省中断"是照搬 x86 服务器的思路，
-        #   在这颗 A9 上代价是**交互延迟 10ms 起步**。实机反馈"同样的软件比
-        #   hi3798mv100 卡得多"，一部分就是 tick 太粗（I/O 完成 → 唤醒 → 调度
-        #   都要等 tick）；250 只多 150 次中断/秒/核，对吞吐影响远小于对响应的影响，
-        #   但 250 与"5 次冷启动卡 2 次"同期出现，稳定性优先，最终固定 100。
+        #   改到 HZ=250 + CONFIG_PREEMPT。理由是交互延迟：
+        #   HZ=100 的 tick 是 10ms，I/O 完成 → 唤醒 → 抢占调度都要等 tick，
+        #   用户体感就是"点一下要愣一下"；250 只多 150 次中断/秒/核，
+        #   对吞吐影响远小于对响应的影响。
+        #   历史包袱要交代清楚：250 曾在"5 次冷启动卡 2 次"同期被回滚过，
+        #   但那两次卡死后来定位到 ms7210 第二遍 program 的 I2C 写（已修），
+        #   与 tick 无关。真再出现卡死，先把 CONFIG_HZ 改回 100 做 A/B。
         # ========================================================
-        # HZ 固定 100：250 唯一动的是调度节拍，且与冷启动卡死同期出现，
-        # 稳定性优先；频率由 governor=performance 钉在最高档，与 HZ 无关。
-        for sym in CONFIG_HZ_100 CONFIG_JUMP_LABEL CONFIG_CPU_FREQ_DEFAULT_GOV_PERFORMANCE CONFIG_SMP; do
+        for sym in CONFIG_HZ_250 CONFIG_JUMP_LABEL CONFIG_CPU_FREQ_DEFAULT_GOV_PERFORMANCE CONFIG_SMP; do
           grep -q "^${sym}=y" .config || { echo "❌ ${sym} 未生效"; exit 1; }
           echo "  ✅ ${sym}=y"
         done
+        # 交互优先：PREEMPT 而不是 voluntary；两者不能同时开
+        grep -q "^CONFIG_PREEMPT=y" .config || { echo "❌ CONFIG_PREEMPT 未开启（仍是 voluntary）"; exit 1; }
+        if grep -q "^CONFIG_PREEMPT_VOLUNTARY=y" .config; then
+          echo "❌ PREEMPT 与 PREEMPT_VOLUNTARY 同时为 y"; exit 1
+        fi
+        echo "  ✅ CONFIG_PREEMPT=y（voluntary 已关）"
         # NR_CPUS 必须 >= 4，否则即使删了 maxcpus 也只有一部分核可用
         grep -q "^CONFIG_NR_CPUS=4" .config || grep -qE "^CONFIG_NR_CPUS=[5-9]|^CONFIG_NR_CPUS=[1-9][0-9]" .config \
           || { echo "❌ CONFIG_NR_CPUS < 4"; exit 1; }
         echo "  ✅ CONFIG_NR_CPUS=$(grep -m1 '^CONFIG_NR_CPUS=' .config | cut -d= -f2)"
-        if grep -q "^CONFIG_HZ_250=y" .config || grep -q "^CONFIG_HZ_300=y" .config; then
-          echo "❌ CONFIG_HZ 仍不是 100（与冷启动稳定性绑定，固定 100）"; exit 1
-        fi
+        grep -q "^CONFIG_HZ=250" .config || { echo "❌ CONFIG_HZ 不是 250"; exit 1; }
+        # CMA 只留 64MB：1GB 板上 256MB 是白留（1080p 帧缓冲只要 8MB）
+        grep -q "^CONFIG_CMA_SIZE_MBYTES=64" .config \
+          || { echo "❌ CONFIG_CMA_SIZE_MBYTES 不是 64（256 会白吃 192MB）"; exit 1; }
+        echo "  ✅ CMA default = 64MB"
         echo "  ✅ CONFIG_HZ=$(grep -m1 '^CONFIG_HZ=' .config | cut -d= -f2)"
 
         # ========================================================
@@ -1207,6 +1214,30 @@ jobs:
         PY
 
         # ========================================================
+        # 内存参数三处对齐：cma=64M 必须同时出现在参数文件与 DTS bootargs
+        # （DTS 与 parameter.txt 的逐字比对在上面已过，这里补另外两份变体，
+        #   免得刷 shell/1cpu 参数时又回到 256MB 的 CMA）
+        # ========================================================
+        for f in parameter.txt parameter-shell.txt parameter-1cpu.txt; do
+          grep -q 'cma=64M' "$GITHUB_WORKSPACE/flash/$f" \
+            || { echo "❌ flash/$f 的 CMDLINE 没有 cma=64M"; exit 1; }
+          echo "  ✅ flash/$f 含 cma=64M"
+        done
+        # DTS 里不许再出现 no-map 死预留（ion/framebuffer 那 322MB 已删）
+        # 先剥注释再匹配：DTS 注释里记录了"试过这三块、地址是多少"，
+        # 直接 grep 整份文件会把注释当证据（eMMC 的 DDR 断言就踩过这个坑）。
+        python3 - "$GITHUB_WORKSPACE/kernel/dts/rk3188-adesk-std.dts" <<'DTSMEM'
+        import sys, re
+        src = open(sys.argv[1], encoding='utf-8').read()
+        src = re.sub(r'/\*.*?\*/', '', src, flags=re.S)
+        src = re.sub(r'//.*', '', src)
+        if re.search(r'no-map|ion@|framebuffer@', src):
+            print('❌ DTS 代码里又有 no-map / ion / framebuffer 预留（会白吃内存）')
+            sys.exit(1)
+        print('  ✅ DTS 无 no-map 死预留（ion/framebuffer 已删）')
+        DTSMEM
+
+        # ========================================================
         # 720p60 变体 DTB 复核：时序必须真的换成了 CEA VIC 4，
         # 且 1080p 的 148500000 / 2200 / 1125 不许残留（否则两份 boot.img 一样）
         # ========================================================
@@ -1414,9 +1445,17 @@ jobs:
         #    要求 vqmmc 1.8V，本板 eMMC 是 3.3V 直供。
         grep -qF 'max-frequency = <48000000>' "$GITHUB_WORKSPACE/kernel/dts/rk3188-adesk-std.dts" \
           || { echo "❌ &emmc 不是 max-frequency 48MHz（SDR 档）"; exit 1; }
-        if grep -qF 'mmc-ddr-3_3v' "$GITHUB_WORKSPACE/kernel/dts/rk3188-adesk-std.dts"; then
-          echo "❌ &emmc 又打开了 mmc-ddr-3_3v：实测读根分区 I/O error，整机无限重启"; exit 1
-        fi
+        # 只看代码、不看注释：DTS 注释里记录了这次 DDR 实测的教训（会写进属性名），
+        # 直接 grep 会把注释误判成"又打开了 DDR"。
+        python3 - "$GITHUB_WORKSPACE/kernel/dts/rk3188-adesk-std.dts" <<'PY'
+        import re, sys
+        src = open(sys.argv[1], encoding='utf-8').read()
+        code = re.sub(r'/\*.*?\*/', '', src, flags=re.S)
+        code = re.sub(r'//.*', '', code)
+        if re.search(r'(?m)^[ \t]*mmc-ddr[^;]*;', code):
+            raise SystemExit('❌ &emmc 又打开了 DDR 模式：实测读根分区 I/O error，整机无限重启')
+        print('  ✅ &emmc 未启用 DDR 模式（只看代码，注释不计）')
+        PY
         grep -qF 'assigned-clock-rates = <384000000>, <192000000>' "$GITHUB_WORKSPACE/kernel/dts/rk3188-adesk-std.dts" \
           || { echo "❌ &cru 没有先钉 cpll=384M 再要 aclk_peri=192MHz（hclk 出不来 48M）"; exit 1; }
         grep -qF 'assigned-clocks = <&cru PLL_CPLL>, <&cru ACLK_PERI>' "$GITHUB_WORKSPACE/kernel/dts/rk3188-adesk-std.dts" \
@@ -1491,6 +1530,8 @@ jobs:
         # eMMC 走 none 调度 + 512KB 预读：udev 规则必须真落盘，且只认 mmcblk*
         if '99-io-sched.rules' not in src:
             fail.append('缺 99-io-sched.rules（IO 调度没改成 none）')
+        if 'SIZE=768M' not in src:
+            fail.append('zram 不是 768M（内存宽裕后应加大压缩 swap）')
         for key in ('KERNEL=="mmcblk*"', 'ATTR{queue/scheduler}="none"'):
             if key not in src:
                 fail.append('IO 调度规则缺 %s' % key)
@@ -1777,7 +1818,9 @@ jobs:
         assert em is not None, '❌ dts 里找不到 &emmc 节点'
         assert 'status = "okay"' in em, '❌ &emmc 必须 okay'
         assert 'non-removable' in em, '❌ &emmc 必须有 non-removable'
-        assert 'mmc-ddr-3_3v' not in em, '❌ &emmc 不许开 DDR（实测读盘 I/O error）'
+        em_code = re.sub(r'/\*.*?\*/', '', em, flags=re.S)
+        assert not re.search(r'(?m)^[ \t]*mmc-ddr', em_code), \
+            '❌ &emmc 不许开 DDR（实测读盘 I/O error）'
         assert re.search(r'max-frequency\s*=\s*<48000000>', em), \
             '❌ &emmc 的 max-frequency 应为 48000000（SDR）'
         print('  ✅ &emmc = okay + non-removable + 48MHz SDR（禁 DDR）')
