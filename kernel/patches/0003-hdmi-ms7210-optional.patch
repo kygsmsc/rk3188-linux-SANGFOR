@@ -395,7 +395,7 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +	freq = (fraw * 2700) >> 12;
 +	stable = (freq <= 500 && v2 > 0x31 && v1 > 0x31 && v0 >= v2) ? 1 : 0;
 +
-+	dev_info(dev, "ms7210: DVIN 实测 ch0=%u ch1=%u ch2=%u freq=%u => stable=%d\n",
++	dev_info(dev, "ms7210: DVIN meas ch0=%u ch1=%u ch2=%u freq=%u stable=%d\n",
 +		 v0, v1, v2, freq, stable);
 +}
 +
@@ -1543,14 +1543,14 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +	ms7210_read(ms, 0x0003, &a);
 +	ms7210_read(ms, 0x1000, &b);
 +	ms7210_read(ms, 0x1281, &c);
-+	dev_err(dev, "149 写前: 0003=%02x 1000=%02x 1281=%02x（原厂 1000 本来是 27）\n",
++	dev_err(dev, "149 write-before: 0003=%02x 1000=%02x 1281=%02x (vendor 1000 was 27)\n",
 +		a, b, c);
 +
 +	ms7210_write(ms, 0x0003, 0x5a);
 +	ms7210_write(ms, 0x1000, 0x5a);
 +	ms7210_read(ms, 0x0003, &a);
 +	ms7210_read(ms, 0x1000, &b);
-+	dev_err(dev, "149 写后: 0003=%02x 1000=%02x（两处都该等于 5a）\n",
++	dev_err(dev, "149 write-after: 0003=%02x 1000=%02x (both should read 5a)\n",
 +		a, b);
 +
 +	/* 相位必须在 DVIN 关闭窗口里改，改完立刻打开（照原厂 0xc09f2c9c/cd8 的顺序） */
@@ -1558,7 +1558,7 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +	ms7210_update_bits(ms, 0x1281, 0x07, 0x05);
 +	ms7210_read(ms, 0x1281, &c);
 +	ms7210_dvin_clk_reset_release(ms, true);
-+	dev_err(dev, "149 相位: 1281 bit[2:0]=%02x（原厂 dvin_phase_adjust(1,1) = 0b101）\n",
++	dev_err(dev, "149 phase: 1281 bit[2:0]=%02x (vendor dvin_phase_adjust(1,1) = 0b101)\n",
 +		c & 0x07);
 +
 +	ms7210_write(ms, 0x0934, 0x29);
@@ -1569,7 +1569,7 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +	ms7210_read(ms, 0x0930, &e);
 +	ms7210_read(ms, 0x0932, &f);
 +	ms7210_read(ms, 0x0913, &g);
-+	dev_err(dev, "149 PHY 补写: 0934=%02x 0930=%02x 0932=%02x 0913=%02x（期望 29/23/11/03）\n",
++	dev_err(dev, "149 PHY patch: 0934=%02x 0930=%02x 0932=%02x 0913=%02x (expect 29/23/11/03)\n",
 +		d, e, f, g);
 +}
 +
@@ -1614,7 +1614,7 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +	 * 0x1207 的 bit0 是输入检测使能，原厂恒写 bit0=1（写 0x10 等于关掉检测引擎，
 +	 * RD 读回永远是 0）。下面这个测量函数照原厂写法置 bit0。
 +	 */
-+	ms7210_dvin_measure_dump(ms, "program 末尾");
++	ms7210_dvin_measure_dump(ms, "end of program");
 +	ms7210_hdmi_tx_output_config(ms, &hc);
 +	/*
 +	 * TMDS 幅度不在这里抬：原厂时间线是 config_video(1.101s) → 定模式(5.519s)
@@ -1650,7 +1650,7 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +		if (ms7210_tx_chan_read(ms, ms->hdmi_tx_chan, 0x0923 + i, &sw[i]))
 +			sw[i] = 0xee;
 +	}
-+	dev_info(dev, "ms7210: TMDS 幅度抬到强档（0923~092a=%02x %02x %02x %02x %02x %02x %02x %02x）\n",
++	dev_info(dev, "ms7210: TMDS swing to strong (0923~092a=%02x %02x %02x %02x %02x %02x %02x %02x)\n",
 +		 sw[0], sw[1], sw[2], sw[3], sw[4], sw[5], sw[6], sw[7]);
 +}
 +
@@ -1667,7 +1667,7 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +	struct device *dev = &ms->i2c->dev;
 +	int stable;
 +
-+	dev_info(dev, "ms7210: 点亮显示通路（power_on → 板级脚 → program）\n");
++	dev_info(dev, "ms7210: display pipeline up (power_on -> board pins -> program)\n");
 +	ms7210_power_on(ms);
 +	ms7210_board_pins_init(ms);
 +	ms7210_program(ms);
@@ -1679,7 +1679,7 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +		msleep(400);
 +		stable = ms7210_hdmi_tx_shell_timing_stable(ms);
 +	}
-+	dev_info(dev, "ms7210: DVIN 输入时序 stable=%d\n", stable);
++	dev_info(dev, "ms7210: DVIN input timing stable=%d\n", stable);
 +	if (stable)
 +		ms7210_program(ms);
 +
@@ -1723,14 +1723,14 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +	if (!*owned) {
 +		ret = gpio_request(gpio, name);
 +		if (ret) {
-+			dev_err(dev, "ms7210: gpio%d 申请失败 %d\n", gpio, ret);
++			dev_err(dev, "ms7210: gpio%d request failed %d\n", gpio, ret);
 +			return ret;
 +		}
 +		*owned = true;
 +	}
 +	ret = gpio_direction_output(gpio, val);
 +	if (ret) {
-+		dev_err(dev, "ms7210: gpio%d 输出 %d 失败 %d\n", gpio, val, ret);
++		dev_err(dev, "ms7210: gpio%d set %d failed %d\n", gpio, val, ret);
 +		return ret;
 +	}
 +	return 0;
@@ -1750,7 +1750,7 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +		g1 = gpio_get_value(MS7210_PIN_VGA_CTL);
 +	if (hdmi_pwr_owned)
 +		g2 = gpio_get_value(MS7210_PIN_HDMI_PWR);
-+	dev_info(dev, "ms7210: 板级脚 vga_ctl=低(%d,%d) hdmi_pwr=低(%d,%d)\n",
++	dev_info(dev, "ms7210: board pins vga_ctl=low(%d,%d) hdmi_pwr=low(%d,%d)\n",
 +		 r1, g1, r2, g2);
 +}
 +
@@ -1820,7 +1820,7 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +	h = ((info >> 16) & 0xfff) + 1;
 +	stride = (unsigned long)vir * 4;
 +	if (!(sys & 1) || !mst || stride < 4 || w < 8 || h < 8) {
-+		dev_warn(dev, "ms7210: VOP0 未开扫（SYS=%08x mst=%08x），跳过开机画面\n",
++		dev_warn(dev, "ms7210: VOP0 not scanning (SYS=%08x mst=%08x), skip splash\n",
 +			 sys, mst);
 +		return;
 +	}
@@ -1828,7 +1828,7 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +	len = stride * h;
 +	mem = memremap((phys_addr_t)mst, len, MEMREMAP_WB);
 +	if (!mem) {
-+		dev_warn(dev, "ms7210: memremap(%08x, %lu) 失败，跳过开机画面\n",
++		dev_warn(dev, "ms7210: memremap(%08x, %lu) failed, skip splash\n",
 +			 mst, len);
 +		return;
 +	}
@@ -1866,7 +1866,7 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +	outer_clean_range((phys_addr_t)mst, (phys_addr_t)mst + len);
 +	memunmap(mem);
 +
-+	dev_info(dev, "ms7210: 开机画面已画 %u×%u（%u 行彩条）\n", w, h, rows);
++	dev_info(dev, "ms7210: splash painted %u x %u (%u rows)\n", w, h, rows);
 +}
 +
 +static void ms7210_paint_work(struct work_struct *work)
@@ -1896,7 +1896,7 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +	ms7210_read(ms, 0x1281, &r1281);
 +	ms7210_read(ms, 0x051d, &r51d);
 +	ms7210_read(ms, 0x0502, &r502);
-+	dev_info(dev, "ms7210: 自检 0003=%02x 1000=%02x 1281=%02x CTS=%02x STATUS=%02x\n",
++	dev_info(dev, "ms7210: selfcheck 0003=%02x 1000=%02x 1281=%02x CTS=%02x STATUS=%02x\n",
 +		 r3, r1000, r1281, r51d, r502);
 +
 +	/* 判据只用 ch0(行总)/ch2(行有效)：ch1(场总) 读数不稳，不能当判据 */
@@ -1907,21 +1907,21 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +	fraw &= 0xff;
 +	freq = (fraw * 2700) >> 12;
 +	ok = (v2 > 0x31 && v0 >= v2 && v0 > 0x31) ? 1 : 0;
-+	dev_info(dev, "ms7210: 自检 ch0=%u ch1=%u ch2=%u freq=%u => %s\n",
-+		 v0, v1, v2, freq, ok ? "输入正常" : "输入异常");
++	dev_info(dev, "ms7210: selfcheck ch0=%u ch1=%u ch2=%u freq=%u => %s\n",
++		 v0, v1, v2, freq, ok ? "input ok" : "input bad");
 +
 +	if (ok)
 +		return;
 +
-+	dev_warn(dev, "ms7210: DVIN 没量到有效输入，原样重编一次\n");
++	dev_warn(dev, "ms7210: DVIN invalid, reprogram once as-is\n");
 +	ms7210_program(ms);
 +	msleep(200);
 +	v0 = ms7210_dvin_measure_ch(ms, 0);
 +	v1 = ms7210_dvin_measure_ch(ms, 1);
 +	v2 = ms7210_dvin_measure_ch(ms, 2);
 +	ok = (v2 > 0x31 && v0 >= v2 && v0 > 0x31) ? 1 : 0;
-+	dev_info(dev, "ms7210: 重编后 ch0=%u ch1=%u ch2=%u => %s\n",
-+		 v0, v1, v2, ok ? "已恢复" : "仍未恢复，改采样相位再试");
++	dev_info(dev, "ms7210: after reprogram ch0=%u ch1=%u ch2=%u => %s\n",
++		 v0, v1, v2, ok ? "recovered" : "still bad, retry sample phase");
 +
 +	if (!ok) {
 +		ms7210_write(ms, 0x1281, 0x15);
@@ -1931,8 +1931,8 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +		v1 = ms7210_dvin_measure_ch(ms, 1);
 +		v2 = ms7210_dvin_measure_ch(ms, 2);
 +		ok = (v2 > 0x31 && v0 >= v2 && v0 > 0x31) ? 1 : 0;
-+		dev_warn(dev, "ms7210: 相位改写后 ch0=%u ch1=%u ch2=%u => %s\n",
-+			 v0, v1, v2, ok ? "已恢复" : "两级都没恢复，需查 VOP 输出与色域");
++		dev_warn(dev, "ms7210: after phase fix ch0=%u ch1=%u ch2=%u => %s\n",
++			 v0, v1, v2, ok ? "recovered" : "both steps failed, check VOP output and color range");
 +	}
 +
 +	ms7210_fb_paint_all(ms);
@@ -1960,7 +1960,7 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +	if (!ms)
 +		return -ENOMEM;
 +
-+	dev_info(dev, "ms7210: 驱动已装载（1080p60 / 24bit RGB / HSVSDE / SDR）\n");
++	dev_info(dev, "ms7210: driver loaded (1080p60 / 24bit RGB / HSVSDE / SDR)\n");
 +
 +	ms->i2c = i2c;
 +	ms->hdmi_tx_chan = 0;
@@ -1982,7 +1982,7 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +	en = devm_gpiod_get_optional(dev, "enable", GPIOD_OUT_HIGH);
 +	if (IS_ERR(en)) {
 +		ret = PTR_ERR(en);
-+		dev_err(dev, "ms7210: 取 enable-gpios 失败(%d)\n", ret);
++		dev_err(dev, "ms7210: get enable-gpios failed (%d)\n", ret);
 +		return ret;
 +	}
 +	if (en) {
@@ -2000,9 +2000,9 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +		gpiod_set_value_cansleep(en, 1);
 +		/* MS7210 上电时序 T1<10ms / T2>10ms，给足 120ms 再读 ID */
 +		msleep(120);
-+		dev_info(dev, "ms7210: enable-gpios 已做复位脉冲 1 0 1，等 120ms 后读 ID\n");
++		dev_info(dev, "ms7210: enable-gpios reset pulse 1 0 1 done, read ID after 120ms\n");
 +	} else {
-+		dev_warn(dev, "ms7210: dts 未给 enable-gpios，芯片可能仍在复位\n");
++		dev_warn(dev, "ms7210: no enable-gpios in dts, chip may still be held in reset\n");
 +	}
 +
 +	/*
@@ -2016,11 +2016,11 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +		msleep(100);
 +	}
 +	if (ret) {
-+		dev_err(dev, "ms7210: 读 CHIPID 失败(%d)，i2c-2@0x%02x 连续 %d 次无应答。按顺序查：\n"
-+			"  (1) enable-gpios(GPIO3_B2) 是否拉高：cat /sys/kernel/debug/gpio | grep gpio-106\n"
-+			"  (2) 芯片供电：MS7210 旁去耦电容两端应有 3.3V(DVDD) 与 1.2V(DVDD12)\n"
-+			"  (3) SDA/SCL 空闲应为 3.3V 上拉，若是 0V 说明总线没通/上拉没供电\n"
-+			"  (4) 若 i2c-2 全部地址都没有 ACK，说明芯片可能根本不在这条总线\n"
++		dev_err(dev, "ms7210: read CHIPID failed (%d), i2c-2@0x%02x no ack %d times. Check:\n"
++			"  (1) enable-gpios(GPIO3_B2) high? cat /sys/kernel/debug/gpio | grep gpio-106\n"
++			"  (2) DVDD 3.3V and DVDD12 1.2V at the decoupling caps next to MS7210\n"
++			"  (3) SDA/SCL idle 3.3V (0V means bus/pullups dead)\n"
++			"  (4) no ack on any address of i2c-2 means the chip is not on this bus\n"
 +			, ret, i2c->addr, tries - 1);
 +		return ret;
 +	}
@@ -2028,7 +2028,7 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +	ms7210_read(ms, MS7210_CHIPID2_REG, &id2);
 +
 +	if (id0 == 0x00 && id1 == 0x00 && id2 == 0x00) {
-+		dev_err(dev, "ms7210: chip id 全 0（芯片未上电或地址不对）\n");
++		dev_err(dev, "ms7210: chip id all zero (not powered or wrong address)\n");
 +		return -ENODEV;
 +	}
 +
@@ -2046,7 +2046,7 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +	INIT_DELAYED_WORK(&ms->health_work, ms7210_health_work);
 +
 +	schedule_delayed_work(&ms->bringup_work, msecs_to_jiffies(disp_delay_ms));
-+	dev_info(dev, "ms7210: 芯片已认到（24bit RGB / HSVSDE / SDR），%u ms 后点亮显示通路\n",
++	dev_info(dev, "ms7210: chip found (24bit RGB / HSVSDE / SDR), bring-up in %u ms\n",
 +		 disp_delay_ms);
 +	return 0;
 +}

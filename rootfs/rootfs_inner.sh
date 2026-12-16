@@ -310,7 +310,7 @@ cat > /etc/tmpfiles.d/tmp-clean.conf << 'TCONF'
 d /tmp 1777 root root 3d
 TCONF
 
-# ---- ：低内存机器的内核参数 ----
+# ---- 194：低内存机器的内核参数（含 vm.swappiness）----
 # 默认 dirty_ratio=20%（1GB 上就是 200MB）意味着一口气攒 200MB 脏页再刷，
 # eMMC 写入带宽只有几十 MB/s，攒得越多、刷的时候卡得越久（表现为整机顿一下）。
 # 压到 10%/5% 让写盘更平滑；vfs_cache_pressure=50 让 dentry/inode 缓存留久一点，
@@ -320,9 +320,64 @@ cat > /etc/sysctl.d/99-lowmem.conf << 'SYSCTL'
 vm.dirty_background_ratio = 5
 vm.dirty_ratio = 10
 vm.vfs_cache_pressure = 50
+vm.swappiness = 100
 SYSCTL
 
-# ---- ：zram 交换（1GB 跑 CWNAS 的救命项）----
+# ---- 194：开机 40s 打一行性能快照（ASCII，走 printk）----
+# 用户 193 实机反馈"同样的软件比 hi3798mv100 卡得多"。这类问题不能靠猜：
+# 先把 CPU 实际频率（是否真在 1.608GHz）、governor、温度、可用内存、负载
+# 一次性钉在 dmesg 里，下一轮拿这一行就能判断是频率没上去、还是内存/IO 顶住了。
+cat > /usr/local/sbin/perf-snapshot.sh << 'PERFSNAP'
+#!/bin/sh
+# 194: one ASCII perf line into kmsg 40s after boot.
+sleep 40
+n=$(nproc 2>/dev/null || echo 4)
+f=""
+i=0
+while [ "$i" -lt "$n" ]; do
+    cur=$(cat "/sys/devices/system/cpu/cpu$i/cpufreq/scaling_cur_freq" 2>/dev/null)
+    if [ -n "$cur" ]; then f="$f $((cur / 1000))"; else f="$f ?"; fi
+    i=$((i + 1))
+done
+gov=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null)
+t=$(cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null)
+[ -n "$t" ] && t="$((t / 1000))C"
+ma=$(awk '/^MemAvailable:/{printf "%d", $2/1024}' /proc/meminfo 2>/dev/null)
+sw=$(awk '/^SwapTotal:/{printf "%d", $2/1024}' /proc/meminfo 2>/dev/null)
+la=$(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null | tr ' ' '/')
+echo "PERF cpus=$n freqMHz=[$f ] gov=${gov:-none} temp=${t:-?} memavailMB=${ma:-?} swapMB=${sw:-?} load=$la" > /dev/kmsg 2>/dev/null
+exit 0
+PERFSNAP
+chmod +x /usr/local/sbin/perf-snapshot.sh
+
+cat > /etc/systemd/system/perf-snapshot.service << 'PERFUNIT'
+[Unit]
+Description=Perf snapshot: one ASCII line into kmsg 40s after boot
+After=multi-user.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/perf-snapshot.sh
+TimeoutStartSec=120
+
+[Install]
+WantedBy=multi-user.target
+PERFUNIT
+systemctl enable perf-snapshot.service 2>/dev/null || true
+
+# ---- 194：关掉 Ubuntu 基础镜像里与桌面/自动更新相关的后台常驻项 ----
+# 这台机器是瘦终端 + NAS，snapd / 自动更新 / motd 拉取这些在 1GB 上纯属噪音：
+# 它们会在开机后抢 IO 和 CPU，是"卡"的体感来源之一。统一 mask（不存在就跳过），
+# 要恢复：systemctl unmask <名字>。
+for u in snapd.service snapd.socket snapd.seeded.service \
+         apt-daily.service apt-daily.timer \
+         apt-daily-upgrade.service apt-daily-upgrade.timer \
+         unattended-upgrades.service motd-news.service motd-news.timer \
+         e2scrub_all.timer e2scrub_reap.service; do
+    systemctl mask "$u" >/dev/null 2>&1 || true
+done
+
+# ---- zram 交换（1GB 跑 CWNAS 的救命项）----
 # 1GB DDR3 跑 NAS 服务时，内存回收会把活跃页反复换出/换入到 eMMC，
 # 那种抖动就是"卡得不行"的直接体感；再严重点就 OOM 杀进程。
 # zram 用压缩内存当 swap：512M 的 zram 在 lz4 下通常能装 1.2~1.5G 数据，
@@ -385,7 +440,7 @@ MARK=/var/lib/.rootfs-grown
 [ -e "$MARK" ] && exit 0
 mkdir -p /var/lib 2>/dev/null
 : > "$MARK" 2>/dev/null || exit 1
-echo "grow: 扩容前 $(df -h / | tail -1)" > /dev/kmsg 2>/dev/null
+echo "grow: before $(df -h / | tail -1)" > /dev/kmsg 2>/dev/null
 if [ -x /usr/lib/systemd/systemd-growfs ]; then
         /usr/lib/systemd/systemd-growfs / || { rm -f "$MARK"; exit 1; }
 elif command -v resize2fs >/dev/null 2>&1; then
@@ -395,14 +450,14 @@ else
         rm -f "$MARK"
         exit 1
 fi
-echo "grow: 扩容后 $(df -h / | tail -1)" > /dev/kmsg 2>/dev/null
+echo "grow: after $(df -h / | tail -1)" > /dev/kmsg 2>/dev/null
 exit 0
 GROWONCE
 chmod +x /usr/local/sbin/grow-rootfs-once.sh
 
 cat > /etc/systemd/system/rootfs-grow-once.service << 'GROWUNIT'
 [Unit]
-Description=首次开机扩容 rootfs（只执行一次，排在 multi-user 之后）
+Description=Grow rootfs once on first boot (after multi-user)
 ConditionPathExists=!/var/lib/.rootfs-grown
 After=multi-user.target
 [Service]
@@ -571,12 +626,12 @@ for d in /sys/class/input/event*; do
         *rk8xx*|*pwrkey*|*Power\ Button*) EV="/dev/input/${d##*/}"; break;;
     esac
 done
-[ -n "$EV" ] || { say "没找到 rk8xx 电源键设备，策略不生效"; exit 0; }
+[ -n "$EV" ] || { say "no rk8xx pwrkey device, policy inactive"; exit 0; }
 # 关键：设备只 open 一次，之后所有读都走这同一个 fd（fd 3）。
 # 如果每次 dd 都重新 open/close，两次 open 之间的事件会被内核丢掉，
 # "快速双按"的第二下就正好可能掉在这个缝里。
-exec 3<"$EV" || { say "打不开 $EV"; exit 1; }
-say "接管 $EV（$(cat "/sys/class/input/${EV##*/}/device/name" 2>/dev/null)）"
+exec 3<"$EV" || { say "cannot open $EV"; exit 1; }
+say "takeover $EV ($(cat "/sys/class/input/${EV##*/}/device/name" 2>/dev/null))"
 
 parse() {
     set -- $(od -An -tu1 -v "$1" | tr -s ' ' '\n' | sed '/^$/d')
@@ -607,7 +662,7 @@ while :; do
     t=$(cut -d. -f1 /proc/uptime 2>/dev/null)
     t=${t:-0}
     if [ "$last" != 0 ] && [ $(( t - last )) -le 1 ]; then
-        say "1.5s 内双击（间隔 $(( t - last ))s）→ 关机"
+        say "double click within 1.5s (gap $(( t - last ))s) -> poweroff"
         last=0
         systemctl poweroff
         continue
@@ -615,7 +670,7 @@ while :; do
     # 按住判定：按下后再等 5s 有没有"释放"事件；超时 = 长按
     timeout 5 dd bs=16 count=1 of=/tmp/.pkre <&3 2>/dev/null
     if [ $? -ne 0 ]; then
-        say "按住 >=5s → 热重启"
+        say "held >=5s -> reboot"
         systemctl reboot
         sleep 3
         continue
@@ -627,7 +682,7 @@ chmod +x /usr/local/sbin/powerkeyd.sh
 
 cat > /etc/systemd/system/powerkeyd.service << 'PKSVC'
 [Unit]
-Description=电源键策略（短按忽略 / 双击关机 / 长按 5s 热重启）
+Description=Power key policy (ignore short / double-click poweroff / hold 5s reboot)
 After=multi-user.target
 [Service]
 Type=simple
@@ -672,8 +727,8 @@ mkdir -p /run/udev
 
 say()  { echo; echo "## $*"; }
 ds()   { echo "KMSG-$1" > /dev/kmsg 2>/dev/null || true; }
-step() { say "$1 开始"; ds "$1 开始"; }
-pass() { say "$1 通过"; ds "$1 通过"; }
+step() { say "$1 START"; ds "$1 START"; }
+pass() { say "$1 PASS"; ds "$1 PASS"; }
 
 echo
 echo "##########卡点七步复现 ##########"
@@ -911,25 +966,29 @@ systemctl enable serial-getty@ttyS2.service 2>/dev/null || true
 systemctl enable getty@tty1.service 2>/dev/null \
   || ln -sf /lib/systemd/system/getty@.service /etc/systemd/system/getty.target.wants/getty@tty1.service 2>/dev/null || true
 
-# ---- 190/193：屏幕一通电就该看到"从 boot 起的日志"，而不是只有一个光标 ----
+# ---- 190/193/194：屏幕一通电就该看到"从 boot 起的日志"，而不是只有一个光标 ----
 # 物理事实（软件绕不过去）：这块屏要等三件事做完才有信号——
 #   VOP 出图（约 6.5s）→ DRM fbdev 注册 → MS7210 打开 TMDS（193 起约 8.5s）。
 # 在那之前写进 vt1 的东西只躺在显存缓冲里，屏幕是黑的；0~6.5s 的早期内核日志
 # 在 HDMI 上不可能有画面（那时 MS7210 连 I2C 都还没配），只有 TTL 的 earlycon 有。
-# 所以：
-#   ① 等"显示通路点亮 + fbcon 接管"两个事件；
-#   ② 立刻把 dmesg 全量回放到 /dev/tty1（第一屏就是完整启动日志）；
-#   ③ 之后内核消息继续实时打到这块屏；
-#   ④ agetty 排在回放之后启动；Debian/Ubuntu 的 getty@.service 自带 --noclear，
-#      所以回放内容不会被登录提示清掉。
+#
+# 194 按 193 实机结果改口径（用户原话："日志滚屏时屏幕狂闪"）：
+#   全量回放 327 行 = 327 次整屏滚动。fbcon 每次滚动都要把 1080p 整帧搬一遍
+#   （实测 ~12ms/行，193 的 dmesg 里 CBLOG 11.4s→15.4s 正好 4 秒），193 之前这段
+#   发生在屏亮之前所以看不见；193 把点亮提前到 8.56s 后，这 4 秒就变成肉眼可见的狂闪。
+#   所以 194 只回放"一屏"：8 行 boot 摘要（内核/内存/mmc/ms7210/网口/音频）+ dmesg 尾部，
+#   行数按实际屏幕行数算，一次 write 下去，最多一屏滚动。完整日志走 dmesg（TTL/SSH）。
+#
+#   另外：console 字体是 8x16，没有中文字形 —— 任何中文打到 tty1 都会变成 ▒。
+#   所以凡是会走 printk / 控制台 / systemd Description 的字，一律 ASCII。
 cat > /usr/local/sbin/console-bootlog.sh << 'CBLOG'
 #!/bin/sh
-# 等显示通路就绪（最多 30s），再把启动日志回放到 tty1。
-wait_ready() {
+# 194: one-screen replay, ASCII only (8x16 console font has no CJK glyphs).
+wait_disp() {
     i=0
     while [ $i -lt 30 ]; do
         if [ -e /sys/class/graphics/fb0 ] &&
-           dmesg 2>/dev/null | grep -q "点亮显示通路"; then
+           dmesg 2>/dev/null | grep -q "display pipeline up"; then
             return 0
         fi
         sleep 1
@@ -938,26 +997,35 @@ wait_ready() {
     return 1
 }
 [ -c /dev/tty1 ] || exit 0
-if wait_ready; then
-    echo "CBLOG 显示通路已就绪，开始回放（t=$(cut -d. -f1 /proc/uptime)s）" > /dev/kmsg 2>/dev/null
-else
-    echo "CBLOG 等显示通路超时（t=$(cut -d. -f1 /proc/uptime)s），照常回放" > /dev/kmsg 2>/dev/null
-fi
-LINES=$(dmesg 2>/dev/null | wc -l)
+t0=$(cut -d. -f1 /proc/uptime)
+if wait_disp; then r=ok; else r=timeout; fi
+echo "CBLOG disp=$r t=${t0}s" > /dev/kmsg 2>/dev/null
+rows=$(stty size < /dev/tty1 2>/dev/null | cut -d' ' -f1)
+[ "${rows:-0}" -ge 20 ] || rows=67
+body=$((rows - 16))
+[ "$body" -ge 10 ] || body=10
+mmc=$(dmesg 2>/dev/null | grep -o "Bus speed (slot 0) = [0-9]*Hz" | tail -1)
+mem=$(awk '/^MemTotal:/{printf "%d", $2/1024}' /proc/meminfo 2>/dev/null)
 {
-    echo "============ 启动日志（从 boot 起，共 ${LINES} 行）============"
-    dmesg 2>/dev/null
-    echo "============ 以上为启动日志 · 下面可以登录 ============"
-    echo "（屏上只留最后一屏；Shift+PgUp 往上翻历史，Shift+PgDn 翻回来）"
+    echo "======== rk3188 boot log (HDMI console) ========"
+    echo "kernel $(uname -r)  mem ${mem}MB  tty ${rows} rows"
+    echo "mmc1 ${mmc:-no-bus-speed-line}"
+    dmesg 2>/dev/null | grep -m1 "display pipeline up"
+    dmesg 2>/dev/null | grep -m1 "ms7210: selfcheck"
+    dmesg 2>/dev/null | grep -m1 "RTL8201F link up"
+    dmesg 2>/dev/null | grep -m1 "ES8316"
+    echo "-------- last lines of dmesg (full log: dmesg) --------"
+    dmesg 2>/dev/null | tail -n "$body"
+    echo "======== login below / full log: dmesg ========"
 } > /dev/tty1 2>/dev/null
-echo "CBLOG 已回放 ${LINES} 行到 tty1" > /dev/kmsg 2>/dev/null
+echo "CBLOG replay rows=$rows body=$body done t=$(cut -d. -f1 /proc/uptime)s" > /dev/kmsg 2>/dev/null
 exit 0
 CBLOG
 chmod +x /usr/local/sbin/console-bootlog.sh
 
 cat > /etc/systemd/system/console-bootlog.service << 'CBUNIT'
 [Unit]
-Description=HDMI 控制台：显示通路点亮后回放启动日志
+Description=HDMI console: replay boot log (one screen) once display is up
 After=local-fs.target
 Before=getty@tty1.service
 
@@ -1009,23 +1077,26 @@ fi
 #   基本空白 -> 补回最后一屏日志（只补一次，不动 tty 属性、不进登录流程）。
 cat > /usr/local/sbin/console-log-verify.sh << 'CVLOG'
 #!/bin/sh
-# 193：agetty 起来 5s 后核对 vt1 内容；被清了就补一屏回去。
+# 193/194: 5s after getty is up, read vt1 back and see what is actually there.
+# ASCII only: this string also goes through printk to the console.
 [ -c /dev/tty1 ] || exit 0
 if [ ! -r /dev/vcs1 ]; then
-    echo "CVLOG 没有 /dev/vcs1，跳过核对" > /dev/kmsg 2>/dev/null
+    echo "CVLOG no /dev/vcs1, skip" > /dev/kmsg 2>/dev/null
     exit 0
 fi
 sleep 5
-CNT=$(LC_ALL=C tr -d ' \000' < /dev/vcs1 2>/dev/null | wc -c | tr -d ' ')
-if [ "${CNT:-0}" -lt 200 ]; then
-    echo "CVLOG vt1 内容过少（${CNT:-0} 字符），补回最后一屏" > /dev/kmsg 2>/dev/null
+cnt=$(LC_ALL=C tr -d ' \000' < /dev/vcs1 2>/dev/null | wc -c | tr -d ' ')
+if [ "${cnt:-0}" -lt 200 ]; then
+    echo "CVLOG vt1 looks empty (${cnt:-0} chars), refill one screen" > /dev/kmsg 2>/dev/null
+    rows=$(stty size < /dev/tty1 2>/dev/null | cut -d' ' -f1)
+    [ "${rows:-0}" -ge 20 ] || rows=67
+    body=$((rows - 3))
     {
-        echo ""
-        dmesg 2>/dev/null | tail -n 40
-        echo "============ 以上为启动日志的最后一屏 · Shift+PgUp 上翻历史 ============"
+        dmesg 2>/dev/null | tail -n "$body"
+        echo "======== boot log tail refilled / dmesg for full ========"
     } > /dev/tty1 2>/dev/null
 else
-    echo "CVLOG vt1 有 ${CNT} 字符，启动日志在屏上" > /dev/kmsg 2>/dev/null
+    echo "CVLOG vt1 has ${cnt} chars, boot log is on screen" > /dev/kmsg 2>/dev/null
 fi
 exit 0
 CVLOG
@@ -1033,7 +1104,7 @@ chmod +x /usr/local/sbin/console-log-verify.sh
 
 cat > /etc/systemd/system/console-log-verify.service << 'CVUNIT'
 [Unit]
-Description=HDMI 控制台：核对 vt1 是否还留着启动日志（被清了就补一屏）
+Description=HDMI console: verify vt1 still holds the boot log (refill if wiped)
 After=getty@tty1.service
 After=console-bootlog.service
 
@@ -1064,7 +1135,7 @@ chmod +x /usr/local/sbin/console-tail.sh
 
 cat > /etc/systemd/system/console-tail.service << 'CTUNIT'
 [Unit]
-Description=HDMI 控制台：内核日志实时镜像到 tty1
+Description=HDMI console: mirror kernel log to tty1 (manual use)
 After=console-bootlog.service
 
 [Service]
@@ -1124,7 +1195,7 @@ chmod +x /usr/local/sbin/usb-no-autosuspend
 
 cat > /etc/systemd/system/usb-no-autosuspend.service << 'USBSVC'
 [Unit]
-Description=USB 禁止自动挂起
+Description=USB: disable autosuspend
 [Service]
 Type=oneshot
 ExecStart=/usr/local/sbin/usb-no-autosuspend
@@ -1300,16 +1371,16 @@ dhcp_run() {
 }
 
 try_dhcp() {
-  wait_carrier 15 || { log "carrier 一直不是 1，跳过 dhclient"; return 1; }
+  wait_carrier 15 || { log "carrier never 1, skip dhclient"; return 1; }
   sleep 3
   mkdir -p /var/lib/dhcp 2>/dev/null || true
-  log "dhclient 尝试"
+  log "dhclient try"
   if dhcp_run 15 && has_ip; then
     DHCP_OK=1
-    log "DHCP 成功: $($IPCMD -4 -br addr show eth0 2>/dev/null)"
+    log "dhcp ok: $($IPCMD -4 -br addr show eth0 2>/dev/null)"
     return 0
   fi
-  log "dhclient 失败: $(dhcp_reason)"
+  log "dhclient failed: $(dhcp_reason)"
   return 1
 }
 
@@ -1320,10 +1391,10 @@ ensure_ip() {
     sleep 5
     if try_dhcp; then DHCP_FAIL=0; return 0; fi
     DHCP_FAIL=$((DHCP_FAIL+1))
-    log "dhclient 连续失败（$DHCP_FAIL/2）"
+    log "dhclient failed $DHCP_FAIL/2"
   fi
   has_ip && return 0
-  log "回落静态 $STATIC_IP/$STATIC_MASK 网关 $STATIC_GW"
+  log "fallback static $STATIC_IP/$STATIC_MASK gw $STATIC_GW"
   $IPCMD -4 addr add "$STATIC_IP/$STATIC_MASK" dev eth0 2>/dev/null || true
   $IPCMD -4 route replace default via "$STATIC_GW" dev eth0 2>/dev/null || true
   has_ip
@@ -1341,7 +1412,7 @@ $IPCMD link set eth0 up 2>/dev/null || true
 # 开机首轮：安静等 carrier（本板 30s 上下才 Link Up，给到 BOOT_WAIT）。
 # 等不到才重启一次链路 —— 重启后驱动会复位 PHY 并按 DTB 重写，是安全的自愈。
 if ! wait_carrier "$BOOT_WAIT"; then
-  log "开机 ${BOOT_WAIT}s 仍无 carrier，重启一次链路"
+  log "no carrier after ${BOOT_WAIT}s, reset link once"
   link_cycle
   wait_carrier 25 >/dev/null 2>&1 || true
 fi
@@ -1369,7 +1440,7 @@ while :; do
     DOWN_SEC=0
     RECOVER_AT=$DOWN_RECOVER_SEC
     if ! has_ip; then
-      log "eth0 没有 IPv4，开始配置"
+      log "eth0 no IPv4, configuring"
       ensure_ip
       fix_dns          # 刚配完立刻写 DNS，别等下一轮
     fi
@@ -1377,21 +1448,21 @@ while :; do
     # 续期失败不动已配好的地址。 x 30 秒 = 20 分钟，远小于租约一半。
     if [ "$DHCP_OK" = "1" ] && [ $((TICK % 40)) -eq 0 ]; then
       if dhcp_run 15; then
-        log "DHCP 租约已续期"
+        log "dhcp lease renewed"
       else
-        log "DHCP 续期失败（地址保留）: $(dhcp_reason)"
+        log "dhcp renew failed (keep addr): $(dhcp_reason)"
       fi
     fi
   else
     DOWN_SEC=$((DOWN_SEC + _iv))
     # 每 30 秒记一条，别每轮刷 dmesg
     if [ $((DOWN_SEC % 30)) -lt "$_iv" ]; then
-      log "carrier=${C:-?}（已断开 ${DOWN_SEC}s）"
+      log "carrier=${C:-?} down ${DOWN_SEC}s"
     fi
     # 动手间隔递减（60s → 120 → 240 → 480 → 600 封顶）：
     # 网线拔着的时候频繁重启链路没有意义，只会刷 dmesg。
     if [ "$DOWN_SEC" -ge "$RECOVER_AT" ]; then
-      log "链路持续断开 ${DOWN_SEC}s（阈值 ${RECOVER_AT}s），重启 eth0（驱动会重写 PHY）"
+      log "link down ${DOWN_SEC}s (threshold ${RECOVER_AT}s), reset eth0 (driver rewrites PHY)"
       link_cycle
       wait_carrier 25 >/dev/null 2>&1 || true
       DOWN_SEC=0
