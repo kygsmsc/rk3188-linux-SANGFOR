@@ -21,7 +21,7 @@ rootfs 里不放任何硬件相关脚本。
 │   └── patches/                  三个补丁（一驱动一份）
 ├── rootfs/
 │   ├── common.sh                 下载 Ubuntu Base → chroot → 审计
-│   └── rootfs_inner.sh           chroot 内脚本（用户、服务、zram、瘦身）
+│   └── rootfs_inner.sh           chroot 内脚本（用户、服务、zram、中断亲和、瘦身）
 ├── flash/
 │   ├── parameter.txt             主刷（init=/sbin/init）
 │   ├── parameter-shell.txt       救援（init=/bin/sh，串口进 shell）

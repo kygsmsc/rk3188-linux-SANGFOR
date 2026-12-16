@@ -239,8 +239,11 @@ dpkg-reconfigure -f noninteractive tzdata >/dev/null 2>&1 || true
 #   · 能进 login  → 卡死就出在"扩盘 + 并发写 eMMC"这一步，之后改用延后执行；
 #   · 照样卡死    → 与扩盘无关，另行定位（内核已加了开机显示自检打印）。
 # 空间不会丢：进系统后手动跑一次 /usr/local/sbin/grow-rootfs.sh 即可扩满。
+# commit=60：ext4 默认 5 秒把脏数据+日志刷一次盘，48MB/s 的 eMMC 上就是
+# 每 5 秒一次小尖峰。放到 60 秒后随机写明显减少（掉电最多丢最近 60 秒新写的数据，
+# 元数据仍是 journal 保护的有序模式，不会掉文件系统）。
 cat > /etc/fstab << 'FSTAB'
-LABEL=rootfs     /              ext4       defaults,noatime,errors=remount-ro 0     1
+LABEL=rootfs     /              ext4       defaults,noatime,commit=60,errors=remount-ro 0     1
 proc             /proc          proc       defaults                          0     0
 sysfs            /sys           sysfs      defaults                          0     0
 devtmpfs         /dev           devtmpfs   mode=0755,nosuid                  0     0
@@ -347,6 +350,57 @@ SYSCTL
 cat > /etc/udev/rules.d/99-io-sched.rules << 'IORULE'
 ACTION=="add|change", KERNEL=="mmcblk*", ATTR{queue/scheduler}="none", ATTR{queue/read_ahead_kb}="512"
 IORULE
+
+# ---- 中断亲和性：把 eMMC / 网口 / USB 的硬中断摊到不同核 ----
+# 四个 A9 核共用一条 GIC，内核默认把所有 SPI 都投给 CPU0。跑 CWNAS 时
+# 网口、eMMC、USB 的中断连同 softirq 全挤在一个核上，另外三个核在旁边看。
+# 这里按 /proc/interrupts 里的设备名反查 IRQ 号（每次启动编号可能变，不能写死），
+# 分别摊到 CPU1/2/3。任何一步失败都直接放过，绝不影响启动。
+cat > /usr/local/sbin/irq-affinity.sh << 'IRQSH'
+#!/bin/sh
+# Spread device IRQs across cores; no-op when the proc entries are absent.
+set +e
+assign() {
+    pat="$1"; mask="$2"
+    for irq in $(awk -v p="$pat" '/^ *[0-9]+:/ { if ($0 ~ p) { gsub(":","",$1); print $1 } }' /proc/interrupts); do
+        [ -r "/proc/irq/$irq/smp_affinity" ] || continue
+        echo "$mask" > "/proc/irq/$irq/smp_affinity" 2>/dev/null
+    done
+}
+assign mmc 4     # eMMC -> CPU2
+assign eth 2     # emac -> CPU1
+assign dwc2 8    # usb  -> CPU3
+exit 0
+IRQSH
+chmod 755 /usr/local/sbin/irq-affinity.sh
+
+cat > /etc/systemd/system/irq-affinity.service << 'IRQUNIT'
+[Unit]
+Description=Spread mmc/eth/usb IRQs across cores
+After=multi-user.target
+ConditionPathExists=/proc/interrupts
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/irq-affinity.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+IRQUNIT
+systemctl enable irq-affinity.service 2>/dev/null || true
+
+# ---- glibc 每线程内存池收敛 ----
+# glibc 默认按 CPU 数×8 开 arena，每个 arena 实际可涨到几十 MB；Samba/Python
+# 这类多线程服务在 1GB 机器上会因此多占上百 MB。钉成 2 个 arena，
+# 内存更省；代价只是多线程分配时锁竞争略增，对这台机器可忽略。
+mkdir -p /etc/systemd/system.conf.d
+cat > /etc/systemd/system.conf.d/10-malloc-arena.conf << 'MALLOC'
+[Manager]
+DefaultEnvironment="MALLOC_ARENA_MAX=2"
+MALLOC
+grep -q '^MALLOC_ARENA_MAX=' /etc/environment 2>/dev/null \
+  || echo 'MALLOC_ARENA_MAX=2' >> /etc/environment
 
 # ---- 硬件看门狗（dw_wdt）----
 # 正常运行时的兜底：systemd 每半周期喂一次，30s 没喂就复位整机，
