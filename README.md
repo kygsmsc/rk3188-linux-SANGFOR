@@ -16,7 +16,7 @@ rootfs 里不放任何硬件相关脚本。
 ├── .github/workflows/build.yml   Actions 主流程（取内核 → 打补丁 → 编内核 → boot.img → rootfs.img → 自检）
 ├── build_rootfs.sh               rootfs 构建入口（薄壳，调 rootfs/common.sh）
 ├── kernel/
-│   ├── configs/rk3188_defconfig  内核配置（HZ=100、SMP 四核、governor=performance …）
+│   ├── configs/rk3188_defconfig  内核配置（HZ=250 + PREEMPT、SMP 四核、governor=performance、CMA 64M …）
 │   ├── dts/rk3188-adesk-std.dts  板级 DTS（唯一真源）
 │   └── patches/                  三个补丁（一驱动一份）
 ├── rootfs/

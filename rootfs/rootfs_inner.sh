@@ -380,14 +380,15 @@ done
 # ---- zram 交换（1GB 跑 CWNAS 的救命项）----
 # 1GB DDR3 跑 NAS 服务时，内存回收会把活跃页反复换出/换入到 eMMC，
 # 那种抖动就是"卡得不行"的直接体感；再严重点就 OOM 杀进程。
-# zram 用压缩内存当 swap：512M 的 zram 在 lz4 下通常能装 1.2~1.5G 数据，
-# 代价是压缩/解压占 CPU——而这台机器现在只用过 1 个核，4 核放开后
-# CPU 有余量，拿一点换"不卡"是划算的。
+# zram 用压缩内存当 swap：768M 的 zram 在 lz4 下通常能装 1.8~2.2G 数据
+# （上一版是 512M；DTS 里那三块没人引用的 no-map 预留删掉后内存宽裕了，
+#   这里同步加大，把"页在 RAM 里压着"的比例再往上提，少碰 eMMC）。
+# 代价是压缩/解压占 CPU——4 核 + performance governor 有余量，拿一点换"不卡"是划算的。
 # 不想要就 `touch /etc/zram.disabled && systemctl disable zram-swap`。
 cat > /usr/local/sbin/zram-swap.sh << 'ZRAMSH'
 #!/bin/sh
 # zram swap 开关。SIZE 可用 /etc/zram.conf 覆盖。
-SIZE=512M
+SIZE=768M
 [ -f /etc/zram.conf ] && . /etc/zram.conf
 
 case "$1" in

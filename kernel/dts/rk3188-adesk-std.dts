@@ -74,9 +74,14 @@
 		 *   fbcon=nodefer         ← 关掉 fbcon 延迟接管，fbdev 一注册就绑控制台，
 		 *                            否则要等用户态打开 /dev/tty0 才接管（≈16s 之后）
 		 * 顺序不能反：把 tty0 写在前面，/dev/console 又会回到串口，屏上只剩光标。
+		 *
+		 * cma=64M：defconfig 里 CONFIG_CMA_SIZE_MBYTES 是 256MB 的默认值，
+		 * 而这块 1GB 板只需要一个 1080p 帧缓冲（1920*1080*4 ≈ 8MB）。
+		 * 命令行 cma= 优先级高于 CONFIG_CMA_SIZE_MBYTES 与 DT 的 linux,cma 节点，
+		 * 钉成 64M 等于把这台机器上白留的 192MB 还回去（zram 之外最大的一笔）。
 		 */
 		stdout-path = "serial2:115200n8"; /* 只给 earlycon 用：那时还没有显存可画 */
-		bootargs = "earlyprintk keep_bootcon console=ttyS2,115200 console=tty0 fbcon=nodefer root=/dev/mmcblk1p1 rootfstype=ext4 rw rootwait init=/sbin/init blkdevparts=mmcblk1:-@24M(rootfs) mtdparts=rk29xxnand:0x00008000@0x00002000(boot),-@0x0000A000(rootfs) dwc_driver=2 usbcore.autosuspend=-1 dwc2.power_down=0 clk_ignore_unused pd_ignore_unused panic=10";
+		bootargs = "earlyprintk keep_bootcon console=ttyS2,115200 console=tty0 fbcon=nodefer root=/dev/mmcblk1p1 rootfstype=ext4 rw rootwait init=/sbin/init blkdevparts=mmcblk1:-@24M(rootfs) mtdparts=rk29xxnand:0x00008000@0x00002000(boot),-@0x0000A000(rootfs) dwc_driver=2 usbcore.autosuspend=-1 dwc2.power_down=0 clk_ignore_unused pd_ignore_unused panic=10 cma=64M";
 	};
 
 	memory@60000000 {
@@ -84,13 +89,21 @@
 		reg = <0x60000000 0x40000000>; /* 1GB DDR3 */
 	};
 
+	/* reserved-memory 容器保留，但不放任何 no-map 洞。
+	 *
+	 * 之前为了"照原厂内存布局"在这里钉过三块：
+	 *   ion@88400000   100MB、ion@7ee00000 150MB、framebuffer@7a600000 72MB
+	 * 合计从 0x7a600000 一直占到 0x8e800000，共 322MB。
+	 *
+	 * 实测取证：全仓库没有任何 phandle 引用它们（没有 &ion1 / &ion2 / &fb），
+	 * 也没有任何驱动按 reg 去认领；主线 DRM 的帧缓冲从 CMA 分配，不走这块。
+	 * 也就是说这 322MB 从启动那一刻就被声明成"不可用"，纯浪费。
+	 * 1GB 的机器上等于砍掉三分之一内存，是"性能拉夸"最直接的一条。
+	 * 删掉后内存全部交还内核（CMA 由下面的 cma=64M 管）。 */
 	reserved-memory {
 		#address-cells = <1>;
 		#size-cells = <1>;
 		ranges;
-		ion1: ion@88400000 { reg = <0x88400000 0x06400000>; no-map; };
-		ion2: ion@7ee00000 { reg = <0x7ee00000 0x09600000>; no-map; };
-		fb: framebuffer@7a600000 { reg = <0x7a600000 0x04800000>; no-map; };
 	};
 
 	vcc_sys: vsys-regulator {
