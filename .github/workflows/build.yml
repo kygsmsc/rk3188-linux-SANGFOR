@@ -1405,14 +1405,18 @@ jobs:
              | sed 's/#.*//' | grep -qE '^[[:space:]]*sleep[[:space:]]+60'; then
           echo "❌ led-status 里还有 sleep 60（会让蓝灯闪到 68s 才常亮）"; exit 1
         fi
-        # ② eMMC：DDR52（52MHz 双沿，等效约 104MB/s）+ cru 拉速 + 时钟驱动允许向上传 rate
-        #    不能写 100MHz：sclk_emmc 父源 hclk_peri = aclk_peri/4，要 100MHz 得
-        #    aclk_peri=400MHz，而 cpll 只有 384/408 档；且 100MHz SDR 走 HS200，
-        #    要求 vqmmc 1.8V，本板 eMMC 是 3.3V 直供。DDR52 才是这块板的最高档。
-        grep -qF 'max-frequency = <52000000>' "$GITHUB_WORKSPACE/kernel/dts/rk3188-adesk-std.dts" \
-          || { echo "❌ &emmc 没有 max-frequency 52MHz（DDR52 用）"; exit 1; }
-        grep -qF 'mmc-ddr-3_3v;' "$GITHUB_WORKSPACE/kernel/dts/rk3188-adesk-std.dts" \
-          || { echo "❌ &emmc 没有 mmc-ddr-3_3v（DDR 双沿模式没打开，只会跑 48MHz SDR）"; exit 1; }
+        # ② eMMC 固定 48MHz SDR + cru 拉速 + 时钟驱动允许向上传 rate
+        #    为什么不许 DDR：b19 实测 DDR52 枚举成 "new DDR MMC card" 后，
+        #    读根分区首块即 I/O error（sector 49154 = 24MiB），EXT4 读不出
+        #    superblock → VFS panic → panic=10 无限重启。走线撑不住双沿。
+        #    为什么不是 100MHz：sclk_emmc 父源 hclk_peri = aclk_peri/4，要 100MHz
+        #    得 aclk_peri=400MHz，而 cpll 只有 384/408 档；且 100MHz SDR 走 HS200，
+        #    要求 vqmmc 1.8V，本板 eMMC 是 3.3V 直供。
+        grep -qF 'max-frequency = <48000000>' "$GITHUB_WORKSPACE/kernel/dts/rk3188-adesk-std.dts" \
+          || { echo "❌ &emmc 不是 max-frequency 48MHz（SDR 档）"; exit 1; }
+        if grep -qF 'mmc-ddr-3_3v' "$GITHUB_WORKSPACE/kernel/dts/rk3188-adesk-std.dts"; then
+          echo "❌ &emmc 又打开了 mmc-ddr-3_3v：实测读根分区 I/O error，整机无限重启"; exit 1
+        fi
         grep -qF 'assigned-clock-rates = <384000000>, <192000000>' "$GITHUB_WORKSPACE/kernel/dts/rk3188-adesk-std.dts" \
           || { echo "❌ &cru 没有先钉 cpll=384M 再要 aclk_peri=192MHz（hclk 出不来 48M）"; exit 1; }
         grep -qF 'assigned-clocks = <&cru PLL_CPLL>, <&cru ACLK_PERI>' "$GITHUB_WORKSPACE/kernel/dts/rk3188-adesk-std.dts" \
@@ -1440,7 +1444,7 @@ jobs:
           || { echo "❌ disp_delay_ms 不是 2000（HDMI 上只能看到登录之后的内容）"; exit 1; }
         grep -qF 'ifdef CONFIG_FRAMEBUFFER_CONSOLE' drivers/video/ms7210/ms7210.c \
           || { echo "❌ 驱动没按 fbcon 关掉彩条覆盖（会把启动日志盖掉）"; exit 1; }
-        echo "  ✅ 红灯即亮/蓝灯 1s 起闪 8s 转常亮 | eMMC DDR52(52MHz 双沿) | 首启一次性扩容 | HDMI 控制台+USB 键鼠+电源键策略"
+        echo "  ✅ 红灯即亮/蓝灯 1s 起闪 8s 转常亮 | eMMC 48MHz SDR(禁 DDR) | 首启一次性扩容 | HDMI 控制台+USB 键鼠+电源键策略"
 
         # 屏幕登录 + 启动日志回放的结构守卫。
         # 原因：SERIAL_ONLY 那段又把 getty@tty1 mask 回 /dev/null，
@@ -1773,10 +1777,10 @@ jobs:
         assert em is not None, '❌ dts 里找不到 &emmc 节点'
         assert 'status = "okay"' in em, '❌ &emmc 必须 okay'
         assert 'non-removable' in em, '❌ &emmc 必须有 non-removable'
-        assert 'mmc-ddr-3_3v;' in em, '❌ &emmc 必须有 mmc-ddr-3_3v（DDR52）'
-        assert re.search(r'max-frequency\s*=\s*<52000000>', em), \
-            '❌ &emmc 的 max-frequency 应为 52000000'
-        print('  ✅ &emmc = okay + non-removable + DDR52(52MHz)')
+        assert 'mmc-ddr-3_3v' not in em, '❌ &emmc 不许开 DDR（实测读盘 I/O error）'
+        assert re.search(r'max-frequency\s*=\s*<48000000>', em), \
+            '❌ &emmc 的 max-frequency 应为 48000000（SDR）'
+        print('  ✅ &emmc = okay + non-removable + 48MHz SDR（禁 DDR）')
 
         m = re.search(r'aliases\s*\{', src)
         assert m, '❌ dts 里没有 aliases 节点'
