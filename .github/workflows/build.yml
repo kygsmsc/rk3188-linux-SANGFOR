@@ -1157,6 +1157,14 @@ jobs:
                  'msecs_to_jiffies(5000)' 'msecs_to_jiffies(20000)'; do
           grep -qF "$s" drivers/video/ms7210/ms7210.c || { echo "❌ 缺时间线 [$s]"; exit 1; }
         done
+        # 判稳必须是有界轮询（等 CTS stable 上升沿），不能退回"固定采一两个点"：
+        # 采点会错过上升沿，实机上表现为偶发"屏一直黑、再没人动它"。
+        for s in 'ms7210_wait_cts_stable(struct ms7210 *ms' \
+                 'ms7210_wait_cts_stable(ms, 50, 2000)' \
+                 'TX CTS stable after %dms' 'TX CTS not stable in 2000ms'; do
+          grep -qF "$s" drivers/video/ms7210/ms7210.c \
+            || { echo "❌ 判稳不是轮询上升沿（缺 [$s]）"; exit 1; }
+        done
         # swing 必须落在原厂那个绝对时刻（uptime 15720ms），不能又变回"相对 +15.7s"
         for s in 'static unsigned int ms7210_ms_to_swing(void)' \
                  'ktime_get_boottime()' 'vendor_ms = 15720'; do
@@ -1290,7 +1298,7 @@ jobs:
         echo "  ✅ 红灯即亮/蓝灯 1s 起闪 8s 转常亮 | eMMC 48MHz(DT+cru+clk flag) | 首启一次性扩容 | HDMI 控制台+USB 键鼠+电源键策略"
 
         # 屏幕登录 + 启动日志回放的结构守卫。
-        # 的实机教训：SERIAL_ONLY 那段又把 getty@tty1 mask 回 /dev/null，
+        # 原因：SERIAL_ONLY 那段又把 getty@tty1 mask 回 /dev/null，
         # 于是 HDMI 上只剩一个光标、键盘敲了没人读 —— 这里直接按代码结构断言。
         python3 - "$GITHUB_WORKSPACE/rootfs/rootfs_inner.sh" <<'RBCHK'
         import sys
@@ -1323,8 +1331,11 @@ jobs:
             if key not in src:
                 fail.append('屏内容自证缺少 %s' % key)
         # 只回放一屏（按实际行数），别再整屏搬 327 行；并打一行性能快照。
+        # CBLOG unit cmd= 是"服务有没有被拉起"的第一条痕迹（任何分支都会打），
+        # CBSTATE 是 40s 时对两个回放单元 + dclk 的一次性状态快照。
         for key in ('stty size', 'tail -n "$body"', 'perf-snapshot.sh',
-                    'perf-snapshot.service', 'PERF cpus='):
+                    'perf-snapshot.service', 'PERF cpus=',
+                    'CBLOG unit cmd=', 'CBSTATE bootlog='):
             if key not in src:
                 fail.append('缺少 %s' % key)
         # 启动心跳（ttyS2，绕 printk）+ 看门狗接管（dw_wdt + systemd 喂狗）。
