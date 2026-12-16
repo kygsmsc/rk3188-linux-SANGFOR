@@ -319,7 +319,7 @@ jobs:
         make ARCH="${ARCH}" CROSS_COMPILE="${CROSS_COMPILE}" rk3188_defconfig
 
         # ========================================================
-        # 【】内核配置：命令行分区解析器必须真的编进内核
+        # 内核配置：命令行分区解析器必须真的编进内核
         #
         # 依据（6.12.116 源码，block/partitions/Kconfig）：
         #   config PARTITION_ADVANCED
@@ -359,7 +359,7 @@ jobs:
         make ARCH="${ARCH}" CROSS_COMPILE="${CROSS_COMPILE}" olddefconfig
 
         # ========================================================
-        # 【（改为 scripts/config）】
+        # （改为 scripts/config）
         # 早先这里用 sed 直接改 .config 文本兜底。sed 绕过了依赖检查，写进去的
         # 行也不保证合法（比如依赖没满足时它其实不生效）。现在统一走 in-tree 的
         # scripts/config + olddefconfig：依赖由 Kconfig 自己算，写回格式也规范。
@@ -475,8 +475,8 @@ jobs:
         #   都要等 tick）；250 只多 150 次中断/秒/核，对吞吐影响远小于对响应的影响，
         #   但 250 与"5 次冷启动卡 2 次"同期出现，稳定性优先，最终固定 100。
         # ========================================================
-        # PERF 那一行证明频率本来就稳定在 1608MHz（HZ 不是"慢"的原因），
-        # 250 唯一动的就是调度节拍，且与冷启动卡死同期出现，所以固定 100。
+        # HZ 固定 100：250 唯一动的是调度节拍，且与冷启动卡死同期出现，
+        # 稳定性优先；频率由 governor=performance 钉在最高档，与 HZ 无关。
         for sym in CONFIG_HZ_100 CONFIG_JUMP_LABEL CONFIG_CPU_FREQ_DEFAULT_GOV_PERFORMANCE CONFIG_SMP; do
           grep -q "^${sym}=y" .config || { echo "❌ ${sym} 未生效"; exit 1; }
           echo "  ✅ ${sym}=y"
@@ -491,7 +491,7 @@ jobs:
         echo "  ✅ CONFIG_HZ=$(grep -m1 '^CONFIG_HZ=' .config | cut -d= -f2)"
 
         # ========================================================
-        # 【关于 CONFIG_SLUB_DEBUG：它关不掉，别再试】
+        # 关于 CONFIG_SLUB_DEBUG：它关不掉，别再试
         #
         # mm/Kconfig.debug 里的定义是：
         #   config SLUB_DEBUG
@@ -577,14 +577,16 @@ jobs:
         # 之后 `make dtbs` 自动包含，产物目录里也一定会有它。
         # ========================================================
         DTSMK="arch/${ARCH}/boot/dts/rockchip/Makefile"
-        if ! grep -q -- "${BOARD}.dtb" "$DTSMK"; then
-          echo 'dtb-$(CONFIG_ARCH_ROCKCHIP) += '"${BOARD}"'.dtb' >> "$DTSMK"
-          echo "  + $DTSMK: 登记 ${BOARD}.dtb"
-        else
-          echo "  = $DTSMK: ${BOARD}.dtb 已登记"
-        fi
-        grep -q -- "${BOARD}.dtb" "$DTSMK" \
-          || { echo "❌ ${BOARD}.dtb 没登记进 dts Makefile，make dtbs 不会产出它"; exit 1; }
+        for one in "${BOARD}" "${BOARD}-720p"; do
+          if ! grep -q -- "${one}.dtb" "$DTSMK"; then
+            echo 'dtb-$(CONFIG_ARCH_ROCKCHIP) += '"${one}"'.dtb' >> "$DTSMK"
+            echo "  + $DTSMK: 登记 ${one}.dtb"
+          else
+            echo "  = $DTSMK: ${one}.dtb 已登记"
+          fi
+          grep -q -- "${one}.dtb" "$DTSMK" \
+            || { echo "❌ ${one}.dtb 没登记进 dts Makefile，make dtbs 不会产出它"; exit 1; }
+        done
 
         # ========================================================
         # 
@@ -855,7 +857,7 @@ jobs:
         fi
 
         # ========================================================
-        # 【rootfs 不许再碰 PHY】
+        # rootfs 不许再碰 PHY
         #   网口 = DTB（realtek,rmii-*）+ realtek.c 补丁。
         #   rootfs 一旦又出现 mdio-scan / phy_tune，就说明有人把
         #   的兜底塞回来了 —— 那不是我们想要的形状，直接失败。
@@ -942,7 +944,7 @@ jobs:
         #   RK3188 的 crypto 没有 mainline hwrng 驱动，冷启动只能靠中断抖动攒熵，
         #   2.7 秒的冷启动攒不够 256 bit，于是 PID1 就停在 getrandom 上等。
         #
-        # 下面只改【拷进内核树的那份 dts】，仓库里的 dts 源文件保持干净可读；
+        # 下面只改拷进内核树的那份 dts，仓库里的 dts 源文件保持干净可读；
         # 每次构建种子都不同（唯一残留弱点：同一份固件每次启动种子相同）。
         # ========================================================
         python3 - << 'PY'
@@ -975,6 +977,77 @@ jobs:
             if "rng-seed = [" not in open(path, encoding="utf-8").read():
                 raise SystemExit("FAIL: rng-seed injection verify failed for " + path)
         print("  OK: rng-seed injected and verified")
+        PY
+
+        # ========================================================
+        # 720p60 变体 DTB（两套 boot.img 的数据来源）
+        #
+        # 分辨率不是 parameter.txt 能定的：它只写分区表与 CMDLINE，
+        # 真正的时序在 DTB 的 panel-timing 与 ms,* 里，而 DTB 是编进 boot.img 的，
+        # 所以 720p 只能是"另一颗 DTB + 另一个 boot.img"。
+        #
+        # 这里从已经写好 MAC、已经注入 rng-seed 的那份 dts 派生，
+        # 只替换时序属性，其余（网口、音频、I2C、LED、看门狗、bootargs）与 1080p
+        # 那份逐字节相同，避免两份 DT 漂移。
+        # 720p60 = CEA VIC 4：74.25MHz / 1650x750，
+        #   hfront 110 / hsync 40 / hback 220，vfront 5 / vsync 5 / vback 20
+        # ========================================================
+        python3 - "arch/${ARCH}/boot/dts/rockchip/${BOARD}.dts" \
+                  "arch/${ARCH}/boot/dts/rockchip/${BOARD}-720p.dts" << 'PY'
+        import re, sys
+        src, dst = sys.argv[1], sys.argv[2]
+        s = open(src, encoding='utf-8').read()
+
+        # (属性名, 1080p 值, 720p 值)：按行首匹配，避免 hactive 撞上 ms,hactive
+        pairs = [
+            ("ms,pixel-clock",  "148500000", "74250000"),
+            ("ms,htotal",       "2200",      "1650"),
+            ("ms,vtotal",       "1125",      "750"),
+            ("ms,hactive",      "1920",      "1280"),
+            ("ms,vactive",      "1080",      "720"),
+            ("ms,hsync-start",  "2008",      "1390"),
+            ("ms,hsync-end",    "2052",      "1430"),
+            ("ms,vsync-start",  "1084",      "725"),
+            ("ms,vsync-end",    "1089",      "730"),
+            ("ms,vic",          "16",        "4"),
+            ("clock-frequency", "148500000", "74250000"),
+            ("hactive",         "1920",      "1280"),
+            ("hfront-porch",    "88",        "110"),
+            ("hsync-len",       "44",        "40"),
+            ("hback-porch",     "148",       "220"),
+            ("vactive",         "1080",      "720"),
+            ("vfront-porch",    "4",         "5"),
+            ("vback-porch",     "36",        "20"),
+        ]
+        for prop, old, new in pairs:
+            pat = r'(?m)^(\s*)' + re.escape(prop) + r'\s*=\s*<' + old + r'>\s*;'
+            s, n = re.subn(
+                pat,
+                lambda m, p=prop, v=new: '%s%s = <%s>;' % (m.group(1), p, v),
+                s)
+            if n != 1:
+                raise SystemExit("FAIL: 720p 派生：%s = <%s> 命中 %d 次（应恰好 1 次）"
+                                 % (prop, old, n))
+        # VIC 注解也要跟着换，否则 720p 那份 DTB 里写着 "VIC 16 = 1920x1080p60"
+        vic_old = '/* CEA-861 VIC 16 = 1920x1080p60 */'
+        vic_new = '/* CEA-861 VIC 4 = 1280x720p60 */'
+        if s.count(vic_old) != 1:
+            raise SystemExit("FAIL: 720p 派生：VIC 注解命中 %d 次（应恰好 1 次）" % s.count(vic_old))
+        s = s.replace(vic_old, vic_new)
+        open(dst, 'w', encoding='utf-8').write(s)
+
+        # 复核：目标值到位、旧值清零（vsync-len 两个分辨率都是 5，不参与替换）
+        t = open(dst, encoding='utf-8').read()
+        for bad in ("<148500000>", "<2200>", "<1125>", "<2008>",
+                    "<2052>", "<1084>", "<1089>"):
+            if bad in t:
+                raise SystemExit("FAIL: 720p dts 里仍残留 %s" % bad)
+        for good in ("74250000", "<1650>", "<750>", "<1390>", "<1430>", "<725>", "<730>"):
+            if good not in t:
+                raise SystemExit("FAIL: 720p dts 缺少 %s" % good)
+        if t.count("<1280>") < 2 or t.count("<720>") < 2:
+            raise SystemExit("FAIL: 720p dts 的 hactive/vactive 没替换干净")
+        print("  + 生成 %s（1080p60 -> 720p60，18 处时序属性已替换）" % dst)
         PY
 
         make ARCH="${ARCH}" CROSS_COMPILE="${CROSS_COMPILE}" -j"$(nproc)" "${KERNEL_IMAGE}"
@@ -1045,7 +1118,7 @@ jobs:
         find "arch/${ARCH}/boot/dts" -name "*.dtb" -exec cp {} "$GITHUB_WORKSPACE/dtb_out/" \;
         cp "arch/${ARCH}/boot/${KERNEL_IMAGE}" "$GITHUB_WORKSPACE/${KERNEL_IMAGE}"
 
-        # 【】把编译出的 .config 带进产物，出问题可以第一现场核对
+        # 把编译出的 .config 带进产物，出问题可以第一现场核对
         # （排查"分区解析器到底有没有编进去"就是缺少这份实物证据）
         cp .config "$GITHUB_WORKSPACE/kernel.config"
 
@@ -1134,6 +1207,56 @@ jobs:
         PY
 
         # ========================================================
+        # 720p60 变体 DTB 复核：时序必须真的换成了 CEA VIC 4，
+        # 且 1080p 的 148500000 / 2200 / 1125 不许残留（否则两份 boot.img 一样）
+        # ========================================================
+        scripts/dtc/dtc -I dtb -O dts \
+          -o /tmp/chk-720.dts "arch/${ARCH}/boot/dts/rockchip/${BOARD}-720p.dtb" || {
+            echo "❌ dtc 反编译 ${BOARD}-720p.dtb 失败"; exit 1; }
+        python3 - /tmp/chk-720.dts "$GITHUB_WORKSPACE/flash/parameter.txt" << 'PY'
+        import re, sys
+        text = open(sys.argv[1], encoding='utf-8', errors='replace').read()
+
+        def num(prop, need=1):
+            vals = re.findall(r'%s\s*=\s*<([^>]*)>' % re.escape(prop), text)
+            got = [int(v.strip().split()[0], 0) for v in vals if v.strip()]
+            if len(got) < need:
+                raise SystemExit('FAIL: 720p dtb 里 %s 只有 %d 个（应 >= %d）'
+                                 % (prop, len(got), need))
+            return got
+
+        expect = {
+            'ms,pixel-clock': 74250000, 'ms,htotal': 1650, 'ms,vtotal': 750,
+            'ms,hactive': 1280, 'ms,vactive': 720, 'ms,hsync-start': 1390,
+            'ms,hsync-end': 1430, 'ms,vsync-start': 725, 'ms,vsync-end': 730,
+            'ms,vic': 4,
+        }
+        for prop, want in expect.items():
+            got = num(prop)[0]
+            if got != want:
+                raise SystemExit('FAIL: 720p dtb 的 %s = %d，应为 %d' % (prop, got, want))
+        # panel-timing 的两处（clock-frequency 可能与 ms,pixel-clock 重名，取全部复核）
+        for want in (74250000,):
+            if want not in num('clock-frequency'):
+                raise SystemExit('FAIL: 720p dtb 的 panel-timing clock-frequency 不是 74250000')
+        for prop, want in (('hactive', 1280), ('hfront-porch', 110), ('hsync-len', 40),
+                           ('hback-porch', 220), ('vactive', 720), ('vfront-porch', 5),
+                           ('vsync-len', 5), ('vback-porch', 20)):
+            if want not in num(prop):
+                raise SystemExit('FAIL: 720p dtb 的 panel-timing %s 里没有 %d' % (prop, want))
+        if 148500000 in num('clock-frequency') or 148500000 in num('ms,pixel-clock'):
+            raise SystemExit('FAIL: 720p dtb 里还残留 148500000（时序没换掉）')
+
+        # 两份 DTB 的 bootargs 必须完全相同（720p 不许悄悄改启动参数）
+        cm = [l for l in open(sys.argv[2], encoding='utf-8') if l.startswith('CMDLINE:')][0]
+        cm = cm[len('CMDLINE:'):].strip()
+        m = re.search(r'bootargs = "([^"]*)"', text)
+        if not m or m.group(1) != cm:
+            raise SystemExit('FAIL: 720p dtb 的 bootargs 与 parameter.txt CMDLINE 不一致')
+        print('  ✅ 720p dtb：74.25MHz / 1650x750 / VIC 4，bootargs 与 1080p 一致')
+        PY
+
+        # ========================================================
         # MS7210 驱动（终版）守卫：芯片认到并保持复位释放 / 1080p60 点亮 / 彩条自检
         # ========================================================
         for s in 'ms7210: read CHIPID failed' 'enable-gpios' 'gpiod_set_value_cansleep' \
@@ -1196,6 +1319,19 @@ jobs:
         # 模块参数只留 disp_delay_ms 一个
         test "$(grep -c 'module_param' drivers/video/ms7210/ms7210.c)" -eq 1 \
           || { echo "❌ 模块参数不止一个（终版只允许 disp_delay_ms）"; exit 1; }
+        # 电源键：MFD cell + 单中断驱动 + Makefile 挂钩必须三处同时在。
+        # 上游 rk805-pwrkey 要 rise+fall 两个中断，RK808 只有单个 PWRON 位，
+        # 用它必然 probe 失败（实机就是"没有 input 设备、按键全无反应"）。
+        for s in 'rk808_pwrkey_resources' 'RK808_IRQ_PWRON' '.name = "adesk-pwrkey"'; do
+          grep -qF "$s" drivers/mfd/rk8xx-core.c \
+            || { echo "❌ rk808s 缺电源键 cell [$s]"; exit 1; }
+        done
+        grep -qF 'adesk-pwrkey.o' drivers/input/misc/Makefile \
+          || { echo "❌ drivers/input/misc/Makefile 没挂 adesk-pwrkey"; exit 1; }
+        for s in 'KEY_POWER' 'ADESK_PWRKEY_ARM_MS' 'adesk_pwrkey_irq' 'adesk-pwrkey'; do
+          grep -qF "$s" drivers/input/misc/adesk-pwrkey.c \
+            || { echo "❌ adesk-pwrkey.c 缺 [$s]"; exit 1; }
+        done
         test "$(grep -c 'MODULE_PARM_DESC' drivers/video/ms7210/ms7210.c)" -eq 1 \
           || { echo "❌ MODULE_PARM_DESC 不止一个"; exit 1; }
         grep -qE 'MS7210_DEF_HTOTAL[[:space:]]+2200' drivers/video/ms7210/ms7210.c \
@@ -1269,9 +1405,14 @@ jobs:
              | sed 's/#.*//' | grep -qE '^[[:space:]]*sleep[[:space:]]+60'; then
           echo "❌ led-status 里还有 sleep 60（会让蓝灯闪到 68s 才常亮）"; exit 1
         fi
-        # ② eMMC 48MHz：DT 上限 + cru 拉速 + 时钟驱动允许向上传 rate
-        grep -qF 'max-frequency = <48000000>' "$GITHUB_WORKSPACE/kernel/dts/rk3188-adesk-std.dts" \
-          || { echo "❌ &emmc 没有 max-frequency 48MHz"; exit 1; }
+        # ② eMMC：DDR52（52MHz 双沿，等效约 104MB/s）+ cru 拉速 + 时钟驱动允许向上传 rate
+        #    不能写 100MHz：sclk_emmc 父源 hclk_peri = aclk_peri/4，要 100MHz 得
+        #    aclk_peri=400MHz，而 cpll 只有 384/408 档；且 100MHz SDR 走 HS200，
+        #    要求 vqmmc 1.8V，本板 eMMC 是 3.3V 直供。DDR52 才是这块板的最高档。
+        grep -qF 'max-frequency = <52000000>' "$GITHUB_WORKSPACE/kernel/dts/rk3188-adesk-std.dts" \
+          || { echo "❌ &emmc 没有 max-frequency 52MHz（DDR52 用）"; exit 1; }
+        grep -qF 'mmc-ddr-3_3v;' "$GITHUB_WORKSPACE/kernel/dts/rk3188-adesk-std.dts" \
+          || { echo "❌ &emmc 没有 mmc-ddr-3_3v（DDR 双沿模式没打开，只会跑 48MHz SDR）"; exit 1; }
         grep -qF 'assigned-clock-rates = <384000000>, <192000000>' "$GITHUB_WORKSPACE/kernel/dts/rk3188-adesk-std.dts" \
           || { echo "❌ &cru 没有先钉 cpll=384M 再要 aclk_peri=192MHz（hclk 出不来 48M）"; exit 1; }
         grep -qF 'assigned-clocks = <&cru PLL_CPLL>, <&cru ACLK_PERI>' "$GITHUB_WORKSPACE/kernel/dts/rk3188-adesk-std.dts" \
@@ -1284,6 +1425,10 @@ jobs:
         # ④ HDMI 控制台 + 登录后 USB 键鼠
         grep -qF 'powerkeyd.sh' "$GITHUB_WORKSPACE/rootfs/rootfs_inner.sh" \
           || { echo "❌ 没有电源键策略脚本 powerkeyd.sh"; exit 1; }
+        for s in 'double click within 1.5s' 'no action' '*pwrkey*'; do
+          grep -qF "$s" "$GITHUB_WORKSPACE/rootfs/rootfs_inner.sh" \
+            || { echo "❌ powerkeyd 策略缺 [$s]（双击判据/事件源匹配）"; exit 1; }
+        done
         grep -qF 'HandlePowerKey=ignore' "$GITHUB_WORKSPACE/rootfs/rootfs_inner.sh" \
           || { echo "❌ logind 还在管短按电源键（短按会直接关机）"; exit 1; }
         grep -qF 'getty@tty1' "$GITHUB_WORKSPACE/rootfs/rootfs_inner.sh" \
@@ -1295,7 +1440,7 @@ jobs:
           || { echo "❌ disp_delay_ms 不是 2000（HDMI 上只能看到登录之后的内容）"; exit 1; }
         grep -qF 'ifdef CONFIG_FRAMEBUFFER_CONSOLE' drivers/video/ms7210/ms7210.c \
           || { echo "❌ 驱动没按 fbcon 关掉彩条覆盖（会把启动日志盖掉）"; exit 1; }
-        echo "  ✅ 红灯即亮/蓝灯 1s 起闪 8s 转常亮 | eMMC 48MHz(DT+cru+clk flag) | 首启一次性扩容 | HDMI 控制台+USB 键鼠+电源键策略"
+        echo "  ✅ 红灯即亮/蓝灯 1s 起闪 8s 转常亮 | eMMC DDR52(52MHz 双沿) | 首启一次性扩容 | HDMI 控制台+USB 键鼠+电源键策略"
 
         # 屏幕登录 + 启动日志回放的结构守卫。
         # 原因：SERIAL_ONLY 那段又把 getty@tty1 mask 回 /dev/null，
@@ -1330,22 +1475,27 @@ jobs:
         for key in ('/dev/vcs1', 'CVLOG', 'After=getty@tty1.service'):
             if key not in src:
                 fail.append('屏内容自证缺少 %s' % key)
-        # 只回放一屏（按实际行数），别再整屏搬 327 行；并打一行性能快照。
-        # CBLOG unit cmd= 是"服务有没有被拉起"的第一条痕迹（任何分支都会打），
-        # CBSTATE 是 40s 时对两个回放单元 + dclk 的一次性状态快照。
-        for key in ('stty size', 'tail -n "$body"', 'perf-snapshot.sh',
-                    'perf-snapshot.service', 'PERF cpus=',
-                    'CBLOG unit cmd=', 'CBSTATE bootlog='):
+        # 只回放一屏（按实际行数），别再整屏搬 327 行。
+        # CBLOG unit cmd= 是"服务有没有被拉起"的第一条痕迹（任何分支都会打）。
+        for key in ('stty size', 'tail -n "$body"', 'CBLOG unit cmd='):
             if key not in src:
                 fail.append('缺少 %s' % key)
-        # 启动心跳（ttyS2，绕 printk）+ 看门狗接管（dw_wdt + systemd 喂狗）。
-        for key in ('boot-heartbeat.sh', 'boot-heartbeat.service', 'HB $up',
-                    'watchdog0', 'RuntimeWatchdogSec=30s', 'WantedBy=sysinit.target'):
+        # 看门狗接管（dw_wdt + systemd 喂狗）。串口心跳等调试打点不许再回来。
+        for key in ('watchdog0', 'RuntimeWatchdogSec=30s'):
             if key not in src:
                 fail.append('缺少 %s' % key)
+        # eMMC 走 none 调度 + 512KB 预读：udev 规则必须真落盘，且只认 mmcblk*
+        if '99-io-sched.rules' not in src:
+            fail.append('缺 99-io-sched.rules（IO 调度没改成 none）')
+        for key in ('KERNEL=="mmcblk*"', 'ATTR{queue/scheduler}="none"'):
+            if key not in src:
+                fail.append('IO 调度规则缺 %s' % key)
+        for key in ('boot-heartbeat', 'HB $up', 'perf-snapshot', 'PERF cpus=', 'CBSTATE'):
+            if key in src:
+                fail.append('调试打点 [%s] 还在（定稿里不留测试脚本）' % key)
         if fail:
             print('❌ ' + '；'.join(fail)); sys.exit(1)
-        print('  ✅ tty1 不再被掩码 | 回放排在 getty 之前 | 日志写 /dev/tty1 | getty 显式 --noclear | vt1 内容可自证 | 只回放一屏 + 性能快照')
+        print('  ✅ tty1 不再被掩码 | 回放排在 getty 之前 | 日志写 /dev/tty1 | getty 显式 --noclear | vt1 内容可自证 | 只回放一屏 | 无调试打点')
         RBCHK
 
         # ========================================================
@@ -1361,7 +1511,7 @@ jobs:
         root = open(sys.argv[1], encoding='utf-8').read()
         drv = open(sys.argv[2], encoding='utf-8').read()
         bad = []
-        for tag in ('CLOG', 'PERFSNAP', 'GETTYDROP', 'HB', 'HBUNIT'):
+        for tag in ('CLOG', 'GETTYDROP'):
             for m in re.finditer(r"<< '" + tag + r"'\n(.*?)\n" + tag + r"\n", root, re.S):
                 for i, l in enumerate(m.group(1).split('\n'), 1):
                     if re.search(r'[^\x00-\x7f]', l):
@@ -1623,7 +1773,10 @@ jobs:
         assert em is not None, '❌ dts 里找不到 &emmc 节点'
         assert 'status = "okay"' in em, '❌ &emmc 必须 okay'
         assert 'non-removable' in em, '❌ &emmc 必须有 non-removable'
-        print('  ✅ &emmc = okay + non-removable')
+        assert 'mmc-ddr-3_3v;' in em, '❌ &emmc 必须有 mmc-ddr-3_3v（DDR52）'
+        assert re.search(r'max-frequency\s*=\s*<52000000>', em), \
+            '❌ &emmc 的 max-frequency 应为 52000000'
+        print('  ✅ &emmc = okay + non-removable + DDR52(52MHz)')
 
         m = re.search(r'aliases\s*\{', src)
         assert m, '❌ dts 里没有 aliases 节点'
@@ -1728,7 +1881,7 @@ jobs:
           echo "  输入 rootfs_size 为空 → 只用自动值"
         fi
 
-        # 【】硬下限 1024MB：内容只有 289MB，做 2GiB 镜像纯属浪费，
+        # 硬下限 1024MB：内容只有 289MB，做 2GiB 镜像纯属浪费，
         # 每次刷机多写 1GiB，刷写时间和中途被打断的概率都翻倍（这正是前几轮反复
         # 怀疑 "rootfs 没写进去" 的根源）。1024MB 对 289MB 仍有 3.5 倍余量。
         if [ "$IMG_MB" -lt 1024 ]; then
@@ -1751,7 +1904,7 @@ jobs:
         echo "✅ rootfs.img: $(stat -c%s "$FINAL_DIR/rootfs.img") 字节"
 
         # ========================================================
-        # 【】rootfs.img 有效性自检（新增）
+        # rootfs.img 有效性自检（新增）
         #
         # 实机日志已经证明分区没问题：
         #   mmcblk1: p1(rootfs)            ← 分区建出来了
@@ -1798,10 +1951,15 @@ jobs:
         DTB_FILE="dtb_out/${BOARD}.dtb"
         test -f "$DTB_FILE" || { echo "❌ 找不到 $DTB_FILE"; exit 1; }
 
-        cat "${KERNEL_IMAGE}" "$DTB_FILE" > zImage-dtb
+        DTB720_FILE="dtb_out/${BOARD}-720p.dtb"
+        test -f "$DTB720_FILE" || { echo "❌ 找不到 $DTB720_FILE（720p 变体没编出来）"; exit 1; }
+
+        # 两个 kernel+dtb 组合：1080p60 主刷、720p60 备刷（面板/老电视不认 1080p 时用）
+        cat "${KERNEL_IMAGE}" "$DTB_FILE"    > zImage-dtb
+        cat "${KERNEL_IMAGE}" "$DTB720_FILE" > zImage-dtb-720p
 
         # ========================================================
-        # 【】cmdline 只保留一个来源：parameter.txt
+        # cmdline 只保留一个来源：parameter.txt
         #
         # 不要在 workflow 里另写一份 CMDLINE_BOOT（root=/dev/mmcblk1p1、
         # 没有 blkdevparts），那会和 parameter.txt 的 CMDLINE 变成两处独立维护。
@@ -1816,7 +1974,7 @@ jobs:
         echo "参数文件 cmdline: ${CMDLINE_BOOT}"
 
         # ========================================================
-        # 【】硬性校验：没有 blkdevparts / root= 没对准 p1，直接失败。
+        # 硬性校验：没有 blkdevparts / root= 没对准 p1，直接失败。
         # eMMC 上没有 MBR/GPT（日志里 unknown-block(179,1) 已证明），
         # 缺了 blkdevparts 就必然复制那次 panic，没必要白刷一次。
         # ========================================================
@@ -1981,7 +2139,7 @@ jobs:
         make -C mkbootimg-src
 
         # ========================================================
-        # 【】给 boot.img 塞一个"救援 initramfs"（新增）
+        # 给 boot.img 塞一个"救援 initramfs"（新增）
         #
         # 前六轮日志都停在同一个位置，且是同一个含义：
         #   mmcblk1: p1(rootfs)       /  b301 3846144 mmcblk1p1   ← 分区完全正确
@@ -2146,7 +2304,7 @@ jobs:
         INIT_EOF
         sudo chmod 755 "$IR/init"
 
-        # 【】不再依赖 cpio 命令
+        # 不再依赖 cpio 命令
         #  CI 就死在这一步：`gzip -dc ... | cpio -it | grep -qx './init'`
         # 报 "❌ initramfs 里没有 /init"，可归档明明有 868606 字节（内容是在的），
         # 是不同 cpio 版本下 `-t` 的列表输出/退出码形态不一致导致的误判。
@@ -2172,7 +2330,14 @@ jobs:
           --kernel zImage-dtb \
           --cmdline "$CMDLINE_BOOT" \
           -o "$FINAL_DIR/boot.img"
-        echo "✅ boot.img（纯内核，教程同款，主刷）: $(stat -c%s "$FINAL_DIR/boot.img") 字节"
+        echo "✅ boot.img（纯内核，1080p60，主刷）: $(stat -c%s "$FINAL_DIR/boot.img") 字节"
+
+        # 同一份内核、同一份 CMDLINE，只换 DTB：720p60 备刷件
+        ./mkbootimg-src/mkbootimg \
+          --kernel zImage-dtb-720p \
+          --cmdline "$CMDLINE_BOOT" \
+          -o "$FINAL_DIR/boot-720p.img"
+        echo "✅ boot-720p.img（纯内核，720p60，备刷）: $(stat -c%s "$FINAL_DIR/boot-720p.img") 字节"
 
         ./mkbootimg-src/mkbootimg \
           --kernel zImage-dtb \
@@ -2183,14 +2348,16 @@ jobs:
         echo "✅ boot-rescue.img（含救援 initramfs，诊断用）: $(stat -c%s "$FINAL_DIR/boot-rescue.img") 字节"
 
         # ========================================================
-        # 【】回读两个 boot 头做二次确认
+        # 回读两个 boot 头做二次确认
         # 标准 Android boot image：magic "ANDROID!"，page_size 16384（RK3188）。
         # 起角色对调：boot.img 必须 ramdisk_size=0（教程路线），
         # boot-rescue.img 必须带 ramdisk 且 ramdisk_addr=0x62000000。
         # ========================================================
-        python3 - "$FINAL_DIR/boot.img" "$FINAL_DIR/boot-rescue.img" << 'PY'
+        python3 - "$FINAL_DIR/boot.img" "$FINAL_DIR/boot-720p.img" \
+                  "$FINAL_DIR/boot-rescue.img" << 'PY'
         import sys, struct
-        for path, expect_ramdisk in ((sys.argv[1], False), (sys.argv[2], True)):
+        for path, expect_ramdisk in ((sys.argv[1], False), (sys.argv[2], False),
+                                     (sys.argv[3], True)):
             with open(path, 'rb') as f:
                 head = f.read(16384)
             assert head[:8] == b'ANDROID!', path + ' 头不是 ANDROID!（打包格式错误）'
@@ -2212,7 +2379,7 @@ jobs:
                 assert raddr == 0x62000000, 'boot-rescue.img ramdisk_addr 应为 0x62000000'
             else:
                 assert rsize == 0, 'boot.img 必须不带 ramdisk（教程路线：内核自己挂根）'
-        print('✅ 两个 boot 镜像头校验通过（boot.img 纯内核，boot-rescue.img 带救援 ramdisk）')
+        print('✅ 三个 boot 镜像头校验通过（boot.img=1080p60、boot-720p.img=720p60，均为纯内核；boot-rescue.img 带救援 ramdisk）')
         PY
 
         if [ -f "$GITHUB_WORKSPACE/tools/inspect_rk_img.sh" ]; then
@@ -2301,7 +2468,7 @@ jobs:
         cp "$GITHUB_WORKSPACE/kernel.config" "$FINAL_DIR/kernel.config"
 
         # ========================================================
-        # 【】删除 wipe-emmc.sh
+        # 删除 wipe-emmc.sh
         # 曾让用户刷机前 dd 擦 eMMC 前 1MiB，理由是"擦掉旧 MBR 让 loader 重建
         # 分区表"。这个做法是错的：
         #   1) 前 1MiB 里是 loader 本体，擦掉可能直接让盒子进不了 loader；
@@ -2321,8 +2488,10 @@ jobs:
            四行必须全部【打勾】，地址与文件严格对应：
              #1 Loader     0x00000000   loader.bin（原厂，本包未附带则用现有的）
              #2 Parameter  0x00000000   本目录的 parameter.txt
-             #3 boot       0x00002000   本目录的 boot.img      （= 4 MiB，纯内核）
-                                        （只有排查问题才换成 boot-rescue.img）
+             #3 boot       0x00002000   本目录的 boot.img      （= 4 MiB，纯内核，1080p60）
+                                        （电视/显示器不认 1080p 时换 boot-720p.img，
+                                          同一份内核、只有 DTB 时序不同；
+                                          只有排查问题才换成 boot-rescue.img）
              #4 rootfs     0x0000C000   本目录的 rootfs.img    （工具实际写到 28 MiB）
         2. 点击 "执行"。rootfs.img 的大小 = max(内容×1.3, 输入 rootfs_size)，硬下限 1024MiB，
            rootfs 那一行会走 1~3 分钟；
@@ -2333,7 +2502,7 @@ jobs:
            rootfs 分区由内核按 CMDLINE 的 blkdevparts 现场创建。
 
         ========== 刷机前先核对镜像指纹 ==========
-          MANIFEST.sha256 里有 parameter.txt / parameter-rescue.txt / boot.img / boot-rescue.img / rootfs.img
+          MANIFEST.sha256 里有 parameter.txt / parameter-rescue.txt / boot.img / boot-720p.img / boot-rescue.img / rootfs.img
           的 SHA256。rootfs.img 下载被截断 = 刷进去没有 ext4 超级块，症状和刷到一半断电
           一模一样。
             Linux  : sha256sum -c MANIFEST.sha256
@@ -2460,14 +2629,14 @@ jobs:
         EOF
 
         # ========================================================
-        # 【】产物指纹清单
+        # 产物指纹清单
         # rootfs.img 约 1GiB，下载过程一旦被截断，刷进去就是“没有 ext4 超级块”
         # 这种最费时间的假故障。这里生成 MANIFEST.sha256，刷机前先核对：
         #   Windows: certutil -hashfile rootfs.img SHA256
         #   Linux  : sha256sum -c MANIFEST.sha256
         # 指纹一致 → 镜像没坏，问题一定在“刷机时 rootfs 那行有没有真的写下去”。
         # ========================================================
-        ( cd "$FINAL_DIR" && sha256sum parameter.txt parameter-rescue.txt boot.img boot-rescue.img rootfs.img > MANIFEST.sha256 \
+        ( cd "$FINAL_DIR" && sha256sum parameter.txt parameter-rescue.txt boot.img boot-720p.img boot-rescue.img rootfs.img > MANIFEST.sha256 \
           && echo "---- MANIFEST.sha256 ----" && cat MANIFEST.sha256 )
 
         ZIP_NAME="${FINAL_DIR}.zip"
