@@ -1238,9 +1238,9 @@ jobs:
           || { echo "❌ 189：HDMI 所在的 tty1 没有 getty（屏幕上看不到登录口）"; exit 1; }
         grep -qF 'CONFIG_USB_HID=y' "$GITHUB_WORKSPACE/kernel/configs/rk3188_defconfig" \
           || { echo "❌ 189：没有 USB_HID（USB 键盘鼠标不认）"; exit 1; }
-        # 驱动：点亮提前到 9s（赶上启动日志尾段），且 fbcon 在时不再盖彩条
-        grep -qF 'static unsigned int disp_delay_ms = 9000;' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 189：disp_delay_ms 不是 9000（HDMI 上只能看到登录之后的内容）"; exit 1; }
+        # 驱动：点亮提前到 2s（193；屏约 8.5s 就亮，不再等 15.8s），且 fbcon 在时不再盖彩条
+        grep -qF 'static unsigned int disp_delay_ms = 2000;' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 193：disp_delay_ms 不是 2000（HDMI 上只能看到登录之后的内容）"; exit 1; }
         grep -qF 'ifdef CONFIG_FRAMEBUFFER_CONSOLE' drivers/video/ms7210/ms7210.c \
           || { echo "❌ 189：驱动没按 fbcon 关掉彩条覆盖（会把启动日志盖掉）"; exit 1; }
         echo "  ✅ 189：红灯即亮/蓝灯 1s 起闪 8s 转常亮 | eMMC 48MHz(DT+cru+clk flag) | 首启一次性扩容 | HDMI 控制台+USB 键鼠+电源键策略"
@@ -1272,6 +1272,12 @@ jobs:
         for key in ('--noclear', 'TTYVTDisallocate=no', 'ExecStart=-/sbin/agetty'):
             if key not in src:
                 fail.append('getty drop-in 缺 %s（192 的屏幕日志会被清掉）' % key)
+        # 193：屏上"到底还剩什么"必须能自证 —— 直接读 vt1 的文本快照 /dev/vcs1，
+        # 有字就记 CVLOG，基本空白就补一屏。这条不依赖"谁清了屏"的猜测。
+        for key in ('console-log-verify.sh', 'console-log-verify.service',
+                    '/dev/vcs1', 'CVLOG', 'After=getty@tty1.service'):
+            if key not in src:
+                fail.append('193 屏内容自证缺 %s' % key)
         # 191：内核自己就是这块屏的控制台了（console=tty0），再把 dmesg 镜像一遍
         # 会让每行日志在屏上出现两次。console-tail 只留作应急文件，不许 enable。
         for L in src.split('\n'):
@@ -1280,7 +1286,7 @@ jobs:
                 fail.append('191：console-tail 不许 enable（会与 console=tty0 重复刷屏）')
         if fail:
             print('❌ 190/191：' + '；'.join(fail)); sys.exit(1)
-        print('  ✅ 190/191：tty1 不再被掩码 | 回放排在 getty 之前 | 日志写 /dev/tty1 | console-tail 未 enable（内核控制台独占输出）')
+        print('  ✅ 190/191/192/193：tty1 不再被掩码 | 回放排在 getty 之前 | 日志写 /dev/tty1 | console-tail 未 enable | getty 显式 --noclear | vt1 内容可自证')
         RBCHK
         # DTS 语法体检（189）：块注释必须闭合，且注释外不许出现以 '*' 开头的行。
         # 教训：188 清轮次痕迹时删掉了 '/*'，却留下 ' * 正文'，DTC 直接
