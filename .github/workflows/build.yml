@@ -469,7 +469,13 @@ jobs:
         #   注意：HZ=100 与 performance governor 不冲突——前者省的是中断，
         #   后者保证频率不降，两者都是"把算力给应用"。
         # ========================================================
-        for sym in CONFIG_HZ_100 CONFIG_JUMP_LABEL CONFIG_CPU_FREQ_DEFAULT_GOV_PERFORMANCE CONFIG_SMP; do
+        #   注意：HZ 194 起由 100 改成 250。原来那条"HZ=100 省中断"是照搬
+        #   x86 服务器的思路，在这颗 A9 上代价是**交互延迟 10ms 起步**：
+        #   用户 193 实机反馈"同样的软件比 hi3798mv100 卡得多"，一部分就是
+        #   tick 太粗（I/O 完成 → 唤醒 → 调度 都要等 tick）。250 只多 150 次
+        #   中断/秒/核，对吞吐影响远小于对响应的影响。
+        # ========================================================
+        for sym in CONFIG_HZ_250 CONFIG_JUMP_LABEL CONFIG_CPU_FREQ_DEFAULT_GOV_PERFORMANCE CONFIG_SMP; do
           grep -q "^${sym}=y" .config || { echo "❌ ${sym} 未生效"; exit 1; }
           echo "  ✅ ${sym}=y"
         done
@@ -478,9 +484,9 @@ jobs:
           || { echo "❌ CONFIG_NR_CPUS < 4"; exit 1; }
         echo "  ✅ CONFIG_NR_CPUS=$(grep -m1 '^CONFIG_NR_CPUS=' .config | cut -d= -f2)"
         if grep -q "^CONFIG_HZ_300=y" .config; then
-          echo "❌ CONFIG_HZ_300 仍为 y（应为 100）"; exit 1
+          echo "❌ CONFIG_HZ_300 仍为 y（应为 250）"; exit 1
         fi
-        echo "  ✅ CONFIG_HZ_300 已关闭"
+        echo "  ✅ CONFIG_HZ=$(grep -m1 '^CONFIG_HZ=' .config | cut -d= -f2)"
 
         # ========================================================
         # 【关于 CONFIG_SLUB_DEBUG：它关不掉，别再试】
@@ -975,7 +981,35 @@ jobs:
 
         sudo make ARCH="${ARCH}" CROSS_COMPILE="${CROSS_COMPILE}" \
           INSTALL_MOD_PATH="$GITHUB_WORKSPACE/usb_pure_rootfs" modules_install
-        sudo chroot "$GITHUB_WORKSPACE/usb_pure_rootfs" /bin/bash -c 'depmod -a 2>/dev/null || true' || true
+
+        # ========================================================
+        # 194：depmod 必须"指名版本"，而且不许把错误吞掉
+        #
+        # 用户 armbian 分支的真实报错：
+        #   ✅ arc_emac.ko / ✅ emac_rockchip.ko（两个 .ko 都在盘上）
+        #   ❌ modules.dep 里没有 emac_rockchip（depmod 失败，modprobe 会找不到）
+        # 根因两条，都在这段里：
+        #   ① 老代码是 `depmod -a 2>/dev/null || true` —— 不带版本号时 depmod 扫的是
+        #      /lib/modules 下**所有**目录，基础镜像自带的旧内核目录也在里面；
+        #      它可能只写了别的版本，或者干脆失败，而 `|| true` 把原因吃干净了。
+        #   ② 校验用 `find -name modules.dep | head -1`，取到哪一份不确定 ——
+        #      两边不保证是同一个内核目录，于是"文件都在、dep 里没有"这种假报错。
+        # 现在：先用 make kernelrelease 取准版本（含 LOCALVERSION 后缀），
+        #      depmod 显式带上它；rootfs 里没有 depmod 就用宿主 `-b` 兜底；
+        #      校验只看 ${KO_ROOT}/${KREL}/modules.dep。
+        # ========================================================
+        KREL=$(make -s ARCH="${ARCH}" CROSS_COMPILE="${CROSS_COMPILE}" kernelrelease)
+        echo "  kernel release = ${KREL}"
+        if sudo chroot "$GITHUB_WORKSPACE/usb_pure_rootfs" /bin/sh -c 'command -v depmod' >/dev/null 2>&1; then
+          sudo chroot "$GITHUB_WORKSPACE/usb_pure_rootfs" /bin/sh -c "depmod -a '${KREL}'" \
+            || { echo "❌ depmod 失败（${KREL}）：modules.dep 生成不出来，modprobe 会全废"; exit 1; }
+          echo "  ✅ depmod（rootfs 内）生成 ${KREL}/modules.dep"
+        else
+          echo "  ⚠️  rootfs 里没有 depmod，改用宿主 depmod -b 兜底"
+          sudo depmod -b "$GITHUB_WORKSPACE/usb_pure_rootfs" -a "${KREL}" \
+            || { echo "❌ 宿主 depmod 失败（${KREL}）"; exit 1; }
+          echo "  ✅ depmod（宿主 -b）生成 ${KREL}/modules.dep"
+        fi
 
         # ========================================================
         # 网口改了 =m，就必须确认 .ko 真的装进了 rootfs。
@@ -992,15 +1026,16 @@ jobs:
             fi
             echo "  ✅ ${ko}.ko -> ${hit#${GITHUB_WORKSPACE}/}"
           done
-          # 不要用 [ -f "${KO_ROOT}/"*/modules.dep ]：通配展开成多个路径时
-          # test 会报 "too many arguments" 并静默为假，构建就误报"找不到 modules.dep"。
-          MDEP=$(find "$KO_ROOT" -name modules.dep 2>/dev/null | head -1)
-          if [ -n "$MDEP" ]; then
+          # 194：只看我们要的那一个版本目录，不再 find|head -1（那是假报错的来源）
+          MDEP="${KO_ROOT}/${KREL}/modules.dep"
+          if [ -s "$MDEP" ]; then
             grep -q "emac_rockchip" "$MDEP" \
-              || { echo "❌ modules.dep 里没有 emac_rockchip（depmod 失败，modprobe 会找不到）"; exit 1; }
-            echo "  ✅ modules.dep 已登记 emac_rockchip"
+              || { echo "❌ ${MDEP#${GITHUB_WORKSPACE}/} 里没有 emac_rockchip"; exit 1; }
+            echo "  ✅ modules.dep 已登记 emac_rockchip（${MDEP#${GITHUB_WORKSPACE}/}）"
           else
-            echo "❌ 找不到 modules.dep"; exit 1
+            echo "❌ 没有 ${MDEP}（depmod 没落到 ${KREL}）"
+            ls -1 "$KO_ROOT" 2>/dev/null | head -5
+            exit 1
           fi
         fi
 
@@ -1099,8 +1134,8 @@ jobs:
         # ========================================================
         # MS7210 驱动（终版）守卫：芯片认到并保持复位释放 / 1080p60 点亮 / 彩条自检
         # ========================================================
-        for s in '读 CHIPID 失败' 'enable-gpios' 'gpiod_set_value_cansleep' \
-                 '已做复位脉冲 1 0 1' 'ms7210_board_pins_init(ms);' \
+        for s in 'ms7210: read CHIPID failed' 'enable-gpios' 'gpiod_set_value_cansleep' \
+                 'ms7210: enable-gpios reset pulse 1 0 1' 'ms7210_board_pins_init(ms);' \
                  'ms7210_read16(struct ms7210 *ms'; do
           grep -qF "$s" drivers/video/ms7210/ms7210.c \
             || { echo "❌ ms7210 补丁没打上或缺 [$s]"; exit 1; }
@@ -1278,6 +1313,11 @@ jobs:
                     '/dev/vcs1', 'CVLOG', 'After=getty@tty1.service'):
             if key not in src:
                 fail.append('193 屏内容自证缺 %s' % key)
+        # 194：只回放一屏（按实际行数），别再整屏搬 327 行；并打一行性能快照。
+        for key in ('stty size', 'tail -n "$body"', 'perf-snapshot.sh',
+                    'perf-snapshot.service', 'PERF cpus='):
+            if key not in src:
+                fail.append('194 缺 %s' % key)
         # 191：内核自己就是这块屏的控制台了（console=tty0），再把 dmesg 镜像一遍
         # 会让每行日志在屏上出现两次。console-tail 只留作应急文件，不许 enable。
         for L in src.split('\n'):
@@ -1286,8 +1326,42 @@ jobs:
                 fail.append('191：console-tail 不许 enable（会与 console=tty0 重复刷屏）')
         if fail:
             print('❌ 190/191：' + '；'.join(fail)); sys.exit(1)
-        print('  ✅ 190/191/192/193：tty1 不再被掩码 | 回放排在 getty 之前 | 日志写 /dev/tty1 | console-tail 未 enable | getty 显式 --noclear | vt1 内容可自证')
+        print('  ✅ 190~194：tty1 不再被掩码 | 回放排在 getty 之前 | 日志写 /dev/tty1 | console-tail 未 enable | getty 显式 --noclear | vt1 内容可自证 | 只回放一屏 + 性能快照')
         RBCHK
+
+        # ========================================================
+        # 194：控制台文本必须是纯 ASCII。
+        # 193 实机 dump /dev/vcs1 看到的是一屏 "▒ ▒ ▒ ▒" —— 原因很直白：
+        # console 字体是 8x16，没有中文字形，任何非 ASCII 打到 tty1 都变成方块。
+        # 这条检查覆盖三处"会走到屏上"的字：heredoc 脚本正文、systemd
+        # Description（systemd 会把 Description 打到控制台）、以及 ms7210 驱动
+        # 的 dev_* 日志（注释里的中文不算，注释不上屏）。
+        # ========================================================
+        python3 - "$GITHUB_WORKSPACE/rootfs/rootfs_inner.sh" drivers/video/ms7210/ms7210.c <<'ASCIICHK'
+        import re, sys
+        root = open(sys.argv[1], encoding='utf-8').read()
+        drv = open(sys.argv[2], encoding='utf-8').read()
+        bad = []
+        for tag in ('CBLOG', 'CVLOG', 'PERFSNAP', 'GETTYDROP'):
+            for m in re.finditer(r"<< '" + tag + r"'\n(.*?)\n" + tag + r"\n", root, re.S):
+                for i, l in enumerate(m.group(1).split('\n'), 1):
+                    if re.search(r'[^\x00-\x7f]', l):
+                        bad.append('%s+%d: %s' % (tag, i, l.strip()[:60]))
+        for i, l in enumerate(root.split('\n'), 1):
+            if 'Description=' in l and re.search(r'[^\x00-\x7f]', l):
+                bad.append('Description@%d: %s' % (i, l.strip()[:60]))
+        t = re.sub(r'/\*.*?\*/', '', drv, flags=re.S)
+        t = re.sub(r'//.*', '', t)
+        for i, l in enumerate(t.split('\n'), 1):
+            if re.search(r'[^\x00-\x7f]', l):
+                bad.append('ms7210.c@%d: %s' % (i, l.strip()[:60]))
+        if bad:
+            print('❌ 控制台文本必须 ASCII（8x16 字体没有中文字形）:')
+            for b in bad[:20]:
+                print('   ' + b)
+            sys.exit(1)
+        print('  ✅ 控制台文本全 ASCII（heredoc / Description / 驱动日志）')
+        ASCIICHK
         # DTS 语法体检（189）：块注释必须闭合，且注释外不许出现以 '*' 开头的行。
         # 教训：188 清轮次痕迹时删掉了 '/*'，却留下 ' * 正文'，DTC 直接
         #   rk3188-adesk-std.dts:551.5-6 syntax error；而"数大括号"根本查不出来
@@ -1815,6 +1889,17 @@ jobs:
           *)
             echo "❌ CMDLINE 必须含 \"console=ttyS2,115200 console=tty0 fbcon=nodefer\"（顺序不能反）"
             exit 1 ;;
+        esac
+        # 194 取证结论：6.12 的 fbcon 已经没有软回卷，`fbcon=scrollback:` 只会让内核
+        # 打一句 "Ignoring scrollback size option" 然后丢掉（drivers/video/fbdev/core/fbcon.c
+        # 的 fb_console_setup 里就是一路 pr_warn + continue）。所以这一条反过来钉：
+        # CMDLINE 里**不许**出现它，屏上历史一律走 dmesg（登录后在屏上敲 dmesg、或 TTL/SSH）。
+        case "${CMDLINE_BOOT}" in
+          *"fbcon=scrollback"*)
+            echo "❌ CMDLINE 里不该有 fbcon=scrollback（6.12 已移除软回卷，只会多一句内核警告）"
+            exit 1 ;;
+          *)
+            echo "  ✅ CMDLINE 没有 fbcon=scrollback（该参数在 6.12 已被忽略）" ;;
         esac
         # 卡死已经定性为"机器真死"（173 的 LED 心跳在卡住时
         # 一动不动），而所有死点都落在
