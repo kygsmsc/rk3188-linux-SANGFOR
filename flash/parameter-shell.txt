@@ -1,0 +1,20 @@
+FIRMWARE_VER:4.2.2
+MACHINE_MODEL:rk3188-adesk-std
+MACHINE_ID:007
+MANUFACTURER:rk3188
+MAGIC:0x5041524B
+ATAG:0x60000800
+MACHINE:3066
+CHECK_MASK:0x80
+KERNEL_IMG:0x60408000
+
+# =====================================================================
+# 救援/shell 参数（init=/bin/sh，串口直接进 shell）
+# =====================================================================
+# 用途：系统起不来、systemd 卡死、密码丢了的时候，用同一份 boot.img 启动，
+#   内核跳进 /bin/sh，手动 fsck / 修文件 / 改密码。不经过 systemd。
+# 与主参数的差别只有三处：没有 console=tty0（只走串口）、没有 fbcon/keep_bootcon、
+#   init=/bin/sh。其余分区、USB、时钟参数逐字相同。
+# 进去以后 rootfs 已按 root= 挂好（rw），可以直接改。
+# =====================================================================
+CMDLINE:earlyprintk console=ttyS2,115200 root=/dev/mmcblk1p1 rootfstype=ext4 rw rootwait init=/bin/sh blkdevparts=mmcblk1:-@24M(rootfs) mtdparts=rk29xxnand:0x00008000@0x00002000(boot),-@0x0000A000(rootfs) dwc_driver=2 clk_ignore_unused pd_ignore_unused
