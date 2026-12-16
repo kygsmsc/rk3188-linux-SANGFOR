@@ -27,7 +27,7 @@
  * 15.720 set_swing           ms7210 swing_work（15.7s）
  *
  * 刻意不建模的两项：poweronpin(37)、WATCHDOG_PIN(38)（都在硬件黑名单里），
- * 取舍理由见 docs/移植总纲.md；eMMC 走 DDR52 模式（&emmc max-frequency）。
+ * 取舍理由见 docs/移植总纲.md；eMMC 固定 48MHz SDR（&emmc max-frequency，DDR 会读盘报错）。
  *
  * 显示口径：HDMI 是这台盒子的标准显示输出 ——
  *   CMDLINE 里 console=ttyS2,115200 在前、console=tty0 在后，
@@ -459,23 +459,29 @@
 	bus-width = <8>;
 	cap-mmc-highspeed;
 	non-removable;
-	/* DDR52：52MHz 时钟、双沿采样，等效带宽约 104MB/s，与 100MHz SDR 同量级。
+	/* 48MHz SDR（highspeed）：这是实测唯一稳定的档，别再往上走。
 	 *
-	 * 为什么不是 max-frequency = <100000000>：
-	 *   1) sclk_emmc 的父源是 hclk_peri，hclk_peri = aclk_peri / 4。要出 100MHz
-	 *      就得 aclk_peri = 400MHz，而 cpll 没有 400MHz 这一档（384 或 408），
+	 * 实测记录（b19 刷机，TTL 全量日志）：
+	 *   试过 DDR52（max-frequency 52M + mmc-ddr-3_3v），枚举成
+	 *   "new DDR MMC card"，总线 48MHz 双沿（等效 96MB/s），
+	 *   随后读根分区第一块就报
+	 *     I/O error, dev mmcblk1, sector 49154（= 24MiB，rootfs 起始）
+	 *     EXT4-fs (mmcblk1p1): unable to read superblock
+	 *     Kernel panic: VFS: Unable to mount root fs
+	 *   panic=10 于是无限重启。结论：这片板的 eMMC 走线撑不住双沿采样，
+	 *   DDR 模式不可用，已回退到 48MHz SDR（b17 起一直稳定）。
+	 *
+	 * 为什么不是 100MHz：
+	 *   1) sclk_emmc 的父源是 hclk_peri，hclk_peri = aclk_peri / 4。要 100MHz
+	 *      得 aclk_peri = 400MHz，而 cpll 没有 400MHz 这一档（384 或 408），
 	 *      408/4 = 102MHz 再 /2 落回 51MHz，拿不到整数 100MHz；
 	 *      把整条 peri 总线从 192MHz 超到 400MHz 更不可取。
 	 *   2) 100MHz SDR 走的是 HS200，要求 vqmmc 1.8V；本板 eMMC 的 vmmc/vqmmc
 	 *      都是 3.3V 直供，没有 1.8V 切换电路，HS200 协商不上。
-	 * 所以用 3.3V 下的 DDR52（mmc-ddr-3_3v），总线速率 uhs-ddr52 = 52MHz * 2，
-	 * 是这块板在不改供电的前提下能拿到的最高档。
 	 *
 	 * 时钟链：hclk_peri 由下面 &cru 的 assigned-clock 钉在 48MHz
-	 * （aclk_peri 192MHz 取 /4），sclk_emmc 分频 1 = 48MHz，落在 52MHz 上限内。
-	 * 若卡片或信号完整性撑不住 DDR52，mmc 核心会自动退回 highspeed(48MHz)。 */
-	max-frequency = <52000000>;
-	mmc-ddr-3_3v;
+	 * （aclk_peri 192MHz 取 /4），sclk_emmc 分频 1 = 48MHz。 */
+	max-frequency = <48000000>;
 	pinctrl-names = "default";
 	pinctrl-0 = <&emmc_clk>, <&emmc_cmd>, <&emmc_rst>;
 	vmmc-supply = <&vcc_io>;
@@ -901,7 +907,7 @@
  * ============================================================ */
 
 /*
- * 外设总线提速：让 eMMC 拿到 48MHz 的 sclk_emmc（DDR52 需要它做双沿时钟）
+ * 外设总线提速：让 eMMC 拿到 48MHz 的 sclk_emmc（默认 32M 上不去，eMMC 会退档）
  * ------------------------------------------------------------
  * 实测（mmc 自己的打印）：sclk_emmc = 31.82MHz、hclk_peri 同频，
  * 再往上是 hclk_peri 的"父频" aclk_peri_pre。mainline 默认把 aclk_peri_pre
