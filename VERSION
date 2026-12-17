@@ -1,5 +1,5 @@
-v4
+v5
 2026-12-17
-开关版 v4：死机取证（DETECT_HUNG_TASK=y、systemd 日志进 kmsg、krel-check 退出开机主链）；不改运行行为
+开关版 v5：新增 ramoops 开关（默认开），关掉即 DTB 无 ramoops、pstore console 不注册，用于二分冷启动硬僵死
 刷机必须成套：boot.img + rootfs.img 必须来自同一次构建
 版本规则见 docs/版本记录-开关版.md
