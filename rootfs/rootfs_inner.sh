@@ -156,9 +156,19 @@ apt-get install -y -qq --no-install-recommends \
 #   libgbm1                 直接分配 DRM buffer（kmscube 的显示后端）
 # 五个包合计约 25MB，全落在 eMMC 上；勾选关掉时这里一行都不执行。
 # ============================================================
-if [ "${INSTALL_MESA:-no}" = "yes" ]; then
+# 兼容三种写法（yes/true/1）：上层是哪种布尔风格都不会静默跳过。
+MESA_ON=no
+case "${INSTALL_MESA:-no}" in
+  yes|YES|true|TRUE|1) MESA_ON=yes ;;
+esac
+if [ "${MESA_ON}" = "yes" ]; then
+    # kmscube 一并装：它是"lima 真能出图"的唯一现场验证手段
+    # （kmscube -D /dev/dri/card1 直接走 KMS + GLES）。
+    # 装进镜像的目的不是省事，而是让板上验证不再需要 apt：
+    # 实测在板上 apt-get update 走到 Reading package lists 43% 会卡死，
+    # 一次被 30s 看门狗复位、一次整机硬停，现场无法定位。
     apt-get install -y -qq --no-install-recommends \
-      libgl1-mesa-dri libegl1 libegl-mesa0 libgles2 libgbm1
+      libgl1-mesa-dri libegl1 libegl-mesa0 libgles2 libgbm1 kmscube
     DRI_DIR="$(ls -d /usr/lib/*-linux-gnueabihf/dri 2>/dev/null | head -1)"
     if [ -z "${DRI_DIR}" ] || [ ! -e "${DRI_DIR}/lima_dri.so" ]; then
         echo "❌ Mesa 已装但找不到 ${DRI_DIR}/lima_dri.so（这个包不带 lima）"
@@ -170,7 +180,9 @@ if [ "${INSTALL_MESA:-no}" = "yes" ]; then
         echo "❌ lima_dri.so 存在但没有 __driDriverGetExtensions_lima 符号"
         exit 1
     fi
-    echo "==> Mesa lima 就绪：${DRI_DIR}/lima_dri.so（$(du -sh "${DRI_DIR}" | cut -f1)）"
+    command -v kmscube > /dev/null 2>&1 \
+      || { echo "❌ kmscube 没装进镜像（开关开了就必须有，板上不能靠 apt 补）"; exit 1; }
+    echo "==> Mesa lima 就绪：${DRI_DIR}/lima_dri.so（$(du -sh "${DRI_DIR}" | cut -f1)）+ $(command -v kmscube)"
 else
     echo "==> Mesa 未安装（INSTALL_MESA=no）：只有内核 /dev/dri 节点，没有 GL 驱动"
 fi
@@ -435,21 +447,79 @@ grep -q '^MALLOC_ARENA_MAX=' /etc/environment 2>/dev/null \
   || echo 'MALLOC_ARENA_MAX=2' >> /etc/environment
 
 # ---- 硬件看门狗（dw_wdt）----
-# 正常运行时的兜底：systemd 每半周期喂一次，30s 没喂就复位整机，
+# 正常运行时的兜底：systemd 每半周期喂一次，60s 没喂就复位整机，
 # 卡死不用再拔电；不需要就 systemctl stop 或把 RuntimeWatchdogSec 去掉。
+#
+# 为什么从 30s 提到 60s：实测 apt 在大批量写 /var/lib/apt/lists 时会出现
+# 数十秒的不可中断停顿（48MB/s eMMC + commit=60），30s 的狗会把"慢"当成
+# "死"直接复位，现场全丢（journald 是 volatile，重启即消失）。
+# 60s 仍在 dw_wdt 的能力范围内（该 IP 的 TOP 上限约 2^31 个 pclk 周期，
+# 本板 pclk 24MHz 时约 89s），既保留兜底、又不会误杀长停顿。
 
 # 看门狗设备：内核给的是 /dev/watchdog0，systemd 只认 /dev/watchdog，用 udev 补个链接。
 cat > /etc/udev/rules.d/99-watchdog.rules << 'WDRULE'
 KERNEL=="watchdog0", SYMLINK+="watchdog"
 WDRULE
 
-# systemd 接管看门狗：30s 内没喂就复位。启动阶段就生效（早于大部分单元）。
+# systemd 接管看门狗：60s 内没喂就复位。启动阶段就生效（早于大部分单元）。
 mkdir -p /etc/systemd/system.conf.d
 cat > /etc/systemd/system.conf.d/50-watchdog.conf << 'WDCNF'
 [Manager]
-RuntimeWatchdogSec=30s
+RuntimeWatchdogSec=60s
 RebootWatchdogSec=5min
 WDCNF
+
+# ---- boot.img / rootfs.img 一致性自检（防混搭刷机）----
+# 起因：只刷 boot.img、不刷同一次构建的 rootfs.img 时，/lib/modules 与
+# 内核版本错位。本仓库大部分驱动是 =m（emac_rockchip、arc_emac_core、
+# hantro-vpu…），模块加载失败后没有任何驱动日志，表现只是"网卡消失、
+# /sys/class/net 只剩 lo 和 sit0"——极难判，实机连查三轮才定位。
+# 这里在开机早期把结论直接打到串口与屏幕（也进 dmesg），一眼可见。
+# 控制台必须是 ASCII：fbcon 的 8x16 字体没有中文字形。
+mkdir -p /usr/local/sbin
+cat > /usr/local/sbin/krel-check.sh << 'KREL'
+#!/bin/sh
+# kernel release vs /lib/modules consistency check
+set -u
+run="$(uname -r)"
+n=0
+mod=""
+for d in /lib/modules/*; do
+    [ -d "$d" ] || continue
+    n=$((n + 1))
+    mod="$(basename "$d")"
+done
+msg=""
+if [ "$n" -eq 0 ]; then
+    msg="KREL: /lib/modules is empty (no module tree at all)"
+elif [ "$n" -gt 1 ]; then
+    msg="KREL: $n module trees under /lib/modules, kernel is $run (ambiguous)"
+elif [ "$mod" != "$run" ]; then
+    msg="KREL MISMATCH: kernel $run vs /lib/modules $mod -> boot.img and rootfs.img are from DIFFERENT builds, all =m drivers (ethernet, vpu) will NOT load"
+fi
+[ -z "$msg" ] && exit 0
+printf '%s\n' "$msg" > /dev/kmsg 2>/dev/null || true
+printf '!! %s\n' "$msg" > /dev/console 2>/dev/null || true
+exit 0
+KREL
+chmod 755 /usr/local/sbin/krel-check.sh
+
+cat > /etc/systemd/system/krel-check.service << 'KRELSVC'
+[Unit]
+Description=kernel release vs /lib/modules consistency check
+DefaultDependencies=no
+After=local-fs.target
+Before=multi-user.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/krel-check.sh
+StandardOutput=journal+console
+
+[Install]
+WantedBy=multi-user.target
+KRELSVC
+systemctl enable krel-check.service 2>/dev/null || true
 
 # ---- 关掉 Ubuntu 基础镜像里与桌面/自动更新相关的后台常驻项 ----
 # 这台机器是瘦终端 + NAS，snapd / 自动更新 / motd 拉取这些在 1GB 上纯属噪音：
