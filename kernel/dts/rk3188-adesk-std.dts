@@ -971,7 +971,7 @@
  * mainline 的 rk3xxx.dtsi 里 wdt@2004c000 是 status = "disabled"，这里打开。
  * 用途是"保命"而不是"修好"：实机 5 次冷启动卡 2 次（7.28s USB 枚举 /
  * 9.76s ms7210 第二遍 program），卡住后串口一行不出、灯也不动。
- * 打开 dw_wdt 后由 systemd 用 RuntimeWatchdogSec=30s 喂狗（rootfs 里有
+ * 打开 dw_wdt 后由 systemd 用 RuntimeWatchdogSec=60s 喂狗（rootfs 里有
  * /etc/systemd/system.conf.d/50-watchdog.conf + 99-watchdog.rules 的符号链接），
  * 一旦饿死 30s 就由硬件复位整机 —— 不用再手动拔电。
  */

@@ -7,8 +7,12 @@
 > CI 会按开关做双向断言（开=必须编进去，关=必须真的没有）。
 > 测试步骤与回退方法见 `docs/试验-图形与硬解.md`。
 >
-> **版本：v2（2026-12-17）** —— 包名带版本号，改动记录见 `docs/版本记录-开关版.md`；
+> **版本：v3（2026-12-17）** —— 包名带版本号，改动记录见 `docs/版本记录-开关版.md`；
 > 机器可读的本版号在根目录 `VERSION`。
+>
+> **v3 只修一处**：CI 里还有一条 v1 时代的断言写着 `RuntimeWatchdogSec=30s`，
+> rootfs 已经是 60s，于是构建在最后一步 `❌ 缺少 RuntimeWatchdogSec=30s` 直接失败。
+> 断言改成 60s（并顺手把 `kmscube` 钉进 Mesa 包清单），源码本身没有别的改动。
 >
 > **v2 修的是"开关打开了但没生效"**：v1 把 `true` 透传给只认 `yes` 的脚本，
 > Mesa 五包一个都没进 rootfs。现在连 `kmscube` 一起烘进镜像，板上验证不需要 apt。
@@ -93,7 +97,7 @@ rootfs 里不放任何硬件相关脚本。
 | 电源键进系统后可用 | 正常：短按无动作 / 1.5s 内双击关机 / 按住 ≈10s 由 PMIC 硬件关机 | `0001` 的 `adesk-pwrkey` cell + `drivers/input/misc/adesk-pwrkey.c` + `powerkeyd.sh` |
 | ES8316 音频 | 正常（8k～48k 全通，48k/16k 实测出声） | `0002` + DTS |
 | MS7210 HDMI | 正常：1080p60 / 148.5MHz，8.5s 亮屏，屏上是启动日志 + 登录口 | 主线 VOP + `rockchip_rgb` + `panel-dpi` + `0003` |
-| 硬件看门狗 | 正常 | DTS `&wdt` + systemd `RuntimeWatchdogSec=30s`（不另设日志打点） |
+| 硬件看门狗 | 正常 | DTS `&wdt` + systemd `RuntimeWatchdogSec=60s`（不另设日志打点） |
 
 已知未解项（极少数冷启动卡死、性能偏弱）见
 `docs/验收与问题.md`。

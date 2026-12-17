@@ -1,5 +1,5 @@
-v2
+v3
 2026-12-17
-开关版 v2：Mesa 开关真生效（修 true/yes 错配）＋ kmscube 烘进镜像 ＋ consoleblank=0 ＋ 看门狗 60s ＋ boot/rootfs 版本自检 ＋ ramoops 黑匣子
+开关版 v3：只修 CI 断言（RuntimeWatchdogSec=30s -> 60s，kmscube 并入包清单）；源码行为与 v2 相同
 刷机必须成套：boot.img + rootfs.img 必须来自同一次构建
 版本规则见 docs/版本记录-开关版.md
