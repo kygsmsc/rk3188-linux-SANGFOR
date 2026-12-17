@@ -313,7 +313,10 @@ jobs:
         export MINIMAL_MODE="${MINIMAL_MODE}"
         # 图形开关：只有 mali400=on 才把 Mesa 五包烘进 rootfs.img；
         # 关掉时 rootfs 与稳定版等价（少这五包），开关不落在镜像里就没意义。
-        export INSTALL_MESA="${ENABLE_MALI400}"
+        # 注意拼写：ENABLE_MALI400 是 "true"/"false"（GitHub 的布尔），而
+        # rootfs_inner.sh 里判断的是 yes/no —— 直接透传 true 会永远不成立，
+        # 结果就是"开关打开了、Mesa 一个包都没装"（v1 实测踩过）。
+        export INSTALL_MESA="$([ "${ENABLE_MALI400}" = "true" ] && echo yes || echo no)"
         export ROOT_PASSWORD="${ROOT_PASSWORD}"
         export CUSTOM_MAC="${CUSTOM_MAC}"
         # 固定 MAC 的单一来源：workflow 的 custom_mac，空则用默认值。
@@ -324,6 +327,11 @@ jobs:
         if [ -n "${BASE_URL:-}" ]; then
           export BASE_URL
         fi
+
+        case "${INSTALL_MESA}" in
+          yes|no) echo "  · Mesa 用户态：INSTALL_MESA=${INSTALL_MESA}" ;;
+          *) echo "❌ INSTALL_MESA 只能是 yes/no，实际是 '${INSTALL_MESA}'（拼写不一致会让 Mesa 静默不装）"; exit 1 ;;
+        esac
 
         chmod +x build_rootfs.sh rootfs/*.sh
         sudo -E ./build_rootfs.sh
@@ -1342,6 +1350,70 @@ jobs:
             || { echo "❌ flash/$f 的 CMDLINE 没有 cma=64M"; exit 1; }
           echo "  ✅ flash/$f 含 cma=64M"
         done
+
+        # consoleblank=0：三份参数都必须有。
+        # 不加的话内核默认 600s，键盘十分钟不动 fbcon 就消隐；在 DRM 上
+        # 消隐会关 CRTC -> VOP 停扫 -> MS7210 丢输入 -> 电视弹"无信号"，
+        # 看起来像"机器死了"，其实只是省电。瘦终端必须常亮。
+        for f in parameter.txt parameter-shell.txt parameter-1cpu.txt; do
+          grep -q 'consoleblank=0' "$GITHUB_WORKSPACE/flash/$f" \
+            || { echo "❌ flash/$f 的 CMDLINE 没有 consoleblank=0"; exit 1; }
+        done
+        echo "  ✅ 三份参数都含 consoleblank=0"
+
+        # ------------------------------------------------------------
+        # pstore/ramoops：死机现场必须留在内存里，不能依赖 volatile journald
+        # 双向断言：DTS 里要有 ramoops 预留（写进 DTB 才算数），且内核侧
+        # PSTORE / PSTORE_RAM 必须真的编进去，否则节点在、驱动不在，白留 2MiB。
+        # ------------------------------------------------------------
+        python3 - "$GITHUB_WORKSPACE/kernel/dts/rk3188-adesk-std.dts" <<'RAMCHK'
+        import re, sys
+        src = open(sys.argv[1], encoding='utf-8').read()
+        src = re.sub(r'/\*.*?\*/', '', src, flags=re.S)
+        src = re.sub(r'//.*', '', src)
+        m = re.search(r'compatible\s*=\s*"ramoops"', src)
+        if not m:
+            print('❌ DTS 里没有 compatible = "ramoops"（panic 现场无处可存）')
+            sys.exit(1)
+        r = re.search(r'ramoops@([0-9a-fA-F]+)\s*\{(.*?)\n\s*\};', src, re.S)
+        if not r:
+            print('❌ DTS 里找不到 ramoops@<addr> 节点')
+            sys.exit(1)
+        body = r.group(2)
+        rg = re.search(r'reg\s*=\s*<0x([0-9a-fA-F]+)\s+0x([0-9a-fA-F]+)>', body)
+        if not rg:
+            print('❌ ramoops 节点没有 reg')
+            sys.exit(1)
+        base = int(rg.group(1), 16); size = int(rg.group(2), 16)
+        lo, hi = 0x60000000, 0xA0000000          # memory@60000000 + 1GB
+        if not (lo <= base and base + size <= hi):
+            print('❌ ramoops 越界：0x%x+0x%x 不在 [0x%x,0x%x)' % (base, size, lo, hi))
+            sys.exit(1)
+        for p in ('record-size', 'console-size'):
+            if not re.search(p + r'\s*=\s*<', body):
+                print('❌ ramoops 缺少 %s' % p)
+                sys.exit(1)
+        if re.search(r'no-map', body):
+            print('❌ ramoops 不能写 no-map（内核映射不到就写不进去）')
+            sys.exit(1)
+        print('  ✅ DTS ramoops@0x%x 大小 0x%x，落在 1GB 内存内，无 no-map' % (base, size))
+        RAMCHK
+        for sym in CONFIG_PSTORE CONFIG_PSTORE_RAM; do
+          grep -qE "^${sym}=y" "$GITHUB_WORKSPACE/kernel/configs/rk3188_defconfig" \
+            || { echo "❌ defconfig 缺 ${sym}=y（ramoops 节点会变成空壳）"; exit 1; }
+        done
+        echo "  ✅ defconfig PSTORE + PSTORE_RAM 都已编入"
+
+        # rootfs 侧三处防回归：kmscube 必须随 Mesa 一起装（板上不再 apt）、
+        # 看门狗必须是 60s（30s 会误杀 apt 的长停顿）、版本一致性自检必须在。
+        grep -qF 'libgl1-mesa-dri libegl1 libegl-mesa0 libgles2 libgbm1 kmscube' \
+          "$GITHUB_WORKSPACE/rootfs/rootfs_inner.sh" \
+          || { echo "❌ Mesa 安装行没带 kmscube（GPU 验证又得靠板上 apt）"; exit 1; }
+        grep -qF 'RuntimeWatchdogSec=60s' "$GITHUB_WORKSPACE/rootfs/rootfs_inner.sh" \
+          || { echo "❌ 看门狗不是 60s（30s 会在大批量写盘时误复位）"; exit 1; }
+        grep -qF 'krel-check.service' "$GITHUB_WORKSPACE/rootfs/rootfs_inner.sh" \
+          || { echo "❌ 没有 krel-check（boot/rootfs 混搭时没人报警）"; exit 1; }
+        echo "  ✅ rootfs：kmscube 随包 + 看门狗 60s + krel 自检"
         # DTS 里不许再出现 no-map 死预留（ion/framebuffer 那 322MB 已删）
         # 先剥注释再匹配：DTS 注释里记录了"试过这三块、地址是多少"，
         # 直接 grep 整份文件会把注释当证据（eMMC 的 DDR 断言就踩过这个坑）。
@@ -1684,6 +1756,9 @@ jobs:
         # 装完必须校验 lima_dri.so —— mesa 包里没有 lima 就等于白装。
         if 'INSTALL_MESA' not in src:
             fail.append('rootfs 里没有 INSTALL_MESA 开关（Mesa 会被无条件安装）')
+        # 只认一个字符串就会踩"上层给 true、这里判 yes"的坑，必须兼容三种写法。
+        if 'yes|YES|true|TRUE|1' not in src:
+            fail.append('MESA_ON 没兼容 yes/true/1（拼写不一致会静默漏装 Mesa）')
         for pkg in ('libgl1-mesa-dri', 'libegl1', 'libegl-mesa0', 'libgles2', 'libgbm1'):
             if pkg not in src:
                 fail.append('缺 Mesa 包 %s' % pkg)
