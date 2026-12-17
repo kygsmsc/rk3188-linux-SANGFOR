@@ -501,6 +501,22 @@ for d in /lib/modules/*; do
     n=$((n + 1))
     mod="$(basename "$d")"
 done
+# 工作点自证：CPU 频率上限与 vdd_arm 电压，这是卡死主线要的第一手数字。
+cf=/sys/devices/system/cpu/cpu0/cpufreq
+if [ -d "$cf" ]; then
+    v=""
+    for r in /sys/class/regulator/regulator.*; do
+        [ "$(cat "$r/name" 2>/dev/null)" = "vdd_arm" ] && v="$(cat "$r/microvolts" 2>/dev/null)"
+    done
+    printf 'CPU: driver=%s gov=%s cur=%s max=%s vdd_arm=%s\n' \
+        "$(cat "$cf/scaling_driver" 2>/dev/null)" \
+        "$(cat "$cf/scaling_governor" 2>/dev/null)" \
+        "$(cat "$cf/scaling_cur_freq" 2>/dev/null)" \
+        "$(cat "$cf/scaling_max_freq" 2>/dev/null)" \
+        "${v:-?}" > /dev/kmsg 2>/dev/null || true
+else
+    printf 'CPU: no cpufreq (driver not bound; running at loader default)\n' > /dev/kmsg 2>/dev/null || true
+fi
 msg=""
 if [ "$n" -eq 0 ]; then
     msg="KREL: /lib/modules is empty (no module tree at all)"
