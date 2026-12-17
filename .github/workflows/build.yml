@@ -94,6 +94,13 @@ on:
         required: false
         type: boolean
         default: true
+      # 卡死对照专用：关掉后 ramoops 节点不会编进 DTB，pstore console 也就
+      # 彻底不注册（每次 printk 不再往 0x9fc00000 写）。稳定版固件请保持开。
+      ramoops:
+        description: '写入 pstore/ramoops 黑匣子（关掉=对照包，用于二分卡死原因）'
+        required: false
+        type: boolean
+        default: true
 
 permissions:
   contents: write
@@ -209,6 +216,7 @@ jobs:
       # 这里显式写"只有明确为 false 才算关"，其余一律 true，默认值就稳了。
       ENABLE_MALI400: ${{ (inputs.mali400 == false || inputs.mali400 == 'false') && 'false' || 'true' }}
       ENABLE_HANTRO: ${{ (inputs.hantro == false || inputs.hantro == 'false') && 'false' || 'true' }}
+      ENABLE_RAMOOPS: ${{ (inputs.ramoops == false || inputs.ramoops == 'false') && 'false' || 'true' }}
 
     steps:
     - name: 1. 检出代码
@@ -375,6 +383,11 @@ jobs:
           kc_off CONFIG_VIDEO_HANTRO_ROCKCHIP
           kc_off CONFIG_VIDEO_HANTRO
           echo "  · hantro  = off：VPU 解码器不编"
+        fi
+        if [ "${ENABLE_RAMOOPS}" = "true" ]; then
+          echo "  · ramoops = on ：保留 ramoops 节点，死机现场写 /sys/fs/pstore/"
+        else
+          echo "  · ramoops = off：树内 DTS 删掉 ramoops 节点（对照包）"
         fi
         make ARCH="${ARCH}" CROSS_COMPILE="${CROSS_COMPILE}" rk3188_defconfig
 
@@ -700,6 +713,22 @@ jobs:
         open(p, 'w', encoding='utf-8').write(new)
         print('  ✅ mali400=off：树内 DTS 已删 &gpu 覆盖块（回到上游 disabled）')
         GPUSET
+        fi
+
+        # ramoops 同理：只在 ramoops=on 时保留。
+        # 关掉是为了卡死二分——它是 b23→v4 之间唯一"每次 printk 都要写一块
+        # 特殊内存"的新增物，也是 pstore console 的唯一使用者。
+        if [ "${ENABLE_RAMOOPS}" != "true" ]; then
+          python3 - "arch/${ARCH}/boot/dts/rockchip/${BOARD}.dts" <<'RAMDEL'
+        import re, sys
+        p = sys.argv[1]
+        s = open(p, encoding='utf-8').read()
+        new, n = re.subn(r'\n\t\tramoops: ramoops@9fc00000 \{(?:[^}]*?)\};', '', s)
+        if n != 1:
+            raise SystemExit('FAIL: ramoops 节点删除失败（命中 %d 次，应恰好 1 次）' % n)
+        open(p, 'w', encoding='utf-8').write(new)
+        print('  ✅ ramoops=off：树内 DTS 已删 ramoops 节点')
+        RAMDEL
         fi
 
         # ========================================================
@@ -1366,6 +1395,7 @@ jobs:
         # 双向断言：DTS 里要有 ramoops 预留（写进 DTB 才算数），且内核侧
         # PSTORE / PSTORE_RAM 必须真的编进去，否则节点在、驱动不在，白留 2MiB。
         # ------------------------------------------------------------
+        if [ "${ENABLE_RAMOOPS}" = "true" ]; then
         python3 - "$GITHUB_WORKSPACE/kernel/dts/rk3188-adesk-std.dts" <<'RAMCHK'
         import re, sys
         src = open(sys.argv[1], encoding='utf-8').read()
@@ -1398,6 +1428,11 @@ jobs:
             sys.exit(1)
         print('  ✅ DTS ramoops@0x%x 大小 0x%x，落在 1GB 内存内，无 no-map' % (base, size))
         RAMCHK
+        else
+          grep -q 'compatible = "ramoops"' /tmp/chk-dtb.dts \
+            && { echo "❌ ramoops=off 但 DTB 里仍有 ramoops 节点"; exit 1; }
+          echo "  ✅ ramoops=off：DTB 里已无 ramoops 节点（对照包）"
+        fi
         for sym in CONFIG_PSTORE CONFIG_PSTORE_RAM; do
           grep -qE "^${sym}=y" "$GITHUB_WORKSPACE/kernel/configs/rk3188_defconfig" \
             || { echo "❌ defconfig 缺 ${sym}=y（ramoops 节点会变成空壳）"; exit 1; }
