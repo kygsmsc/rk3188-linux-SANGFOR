@@ -101,6 +101,19 @@ on:
         required: false
         type: boolean
         default: true
+      # 卡死主线：CPU 工作点。原厂 Android 走 DVFS（RK808 BUCK1 起步 1.10V，
+      # 忙了才升档）；我们的默认 governor 是 performance，opp 最高
+      # 1.608GHz@1.35V 常驻 —— 等于把 4 个核永久钉在原厂只在瞬时才上的点。
+      cpu_max_mhz:
+        description: 'CPU 最高频率：full=不限，1200/1008/816=压到原厂常态档'
+        required: false
+        type: choice
+        options:
+          - '1200'
+          - 'full'
+          - '1008'
+          - '816'
+        default: '1200'
 
 permissions:
   contents: write
@@ -217,6 +230,7 @@ jobs:
       ENABLE_MALI400: ${{ (inputs.mali400 == false || inputs.mali400 == 'false') && 'false' || 'true' }}
       ENABLE_HANTRO: ${{ (inputs.hantro == false || inputs.hantro == 'false') && 'false' || 'true' }}
       ENABLE_RAMOOPS: ${{ (inputs.ramoops == false || inputs.ramoops == 'false') && 'false' || 'true' }}
+      CPU_MAX_MHZ: ${{ inputs.cpu_max_mhz || '1200' }}
 
     steps:
     - name: 1. 检出代码
@@ -388,6 +402,11 @@ jobs:
           echo "  · ramoops = on ：保留 ramoops 节点，死机现场写 /sys/fs/pstore/"
         else
           echo "  · ramoops = off：树内 DTS 删掉 ramoops 节点（对照包）"
+        fi
+        if [ "${CPU_MAX_MHZ}" = "full" ]; then
+          echo "  · cpu_max = full：opp 表不动（4 核可跑到 1.608GHz@1.35V）"
+        else
+          echo "  · cpu_max = ${CPU_MAX_MHZ}MHz：高档 opp 删除 + &cpu0 兜底限频"
         fi
         make ARCH="${ARCH}" CROSS_COMPILE="${CROSS_COMPILE}" rk3188_defconfig
 
@@ -729,6 +748,40 @@ jobs:
         open(p, 'w', encoding='utf-8').write(new)
         print('  ✅ ramoops=off：树内 DTS 已删 ramoops 节点')
         RAMDEL
+        fi
+
+        # CPU 工作点：按开关把高档 opp 从树内 dtsi 删掉，cpufreq-dt 的上限
+        # 自然跟着降；再给 &cpu0 一个 assigned-clock-rates 兜底 —— 万一
+        # cpufreq 根本没绑上，也不会停在 loader 给的高频上。
+        if [ "${CPU_MAX_MHZ}" != "full" ]; then
+          python3 - "arch/${ARCH}/boot/dts/rockchip/rk3188.dtsi" \
+                   "arch/${ARCH}/boot/dts/rockchip/${BOARD}.dts" \
+                   "${CPU_MAX_MHZ}" <<'CPUSET'
+        import re, sys
+        dtsi, board, cap = sys.argv[1], sys.argv[2], int(sys.argv[3])
+        hz = cap * 1000000
+        s = open(dtsi, encoding='utf-8').read()
+        killed = []
+        for f in (1008000000, 1200000000, 1416000000, 1608000000):
+            if f <= hz:
+                continue
+            pat = re.compile(r'\n\t\topp-%d \{[^}]*?\};' % f, re.S)
+            s2, c = pat.subn('', s)
+            if c != 1:
+                raise SystemExit('FAIL: opp-%d 删除命中 %d 次（应恰好 1 次）' % (f, c))
+            s = s2
+            killed.append(f)
+        open(dtsi, 'w', encoding='utf-8').write(s)
+        b = open(board, encoding='utf-8').read()
+        old = '&cpu0 { cpu-supply = <&vdd_cpu>; };'
+        new = ('&cpu0 { cpu-supply = <&vdd_cpu>;\n'
+               '\tassigned-clocks = <&cru ARMCLK>;\n'
+               '\tassigned-clock-rates = <%d>; };' % hz)
+        if b.count(old) != 1:
+            raise SystemExit('FAIL: 板级 DTS 里找不到唯一的 &cpu0 cpu-supply 行')
+        open(board, 'w', encoding='utf-8').write(b.replace(old, new))
+        print('  ✅ cpu_max=%dMHz：删掉 opp %s，并给 &cpu0 加 assigned-clock-rates' % (cap, killed))
+        CPUSET
         fi
 
         # ========================================================
@@ -1432,6 +1485,16 @@ jobs:
           grep -q 'compatible = "ramoops"' /tmp/chk-dtb.dts \
             && { echo "❌ ramoops=off 但 DTB 里仍有 ramoops 节点"; exit 1; }
           echo "  ✅ ramoops=off：DTB 里已无 ramoops 节点（对照包）"
+        fi
+
+        if [ "${CPU_MAX_MHZ}" != "full" ]; then
+          grep -q "opp-1608000000" /tmp/chk-dtb.dts \
+            && { echo "❌ cpu_max 未生效：DTB 里仍有 1.6G 档"; exit 1; }
+          grep -q "opp-1416000000" /tmp/chk-dtb.dts \
+            && { echo "❌ cpu_max 未生效：DTB 里仍有 1.416G 档"; exit 1; }
+          grep -q "assigned-clock-rates" /tmp/chk-dtb.dts \
+            || { echo "❌ DTB 里没有 assigned-clock-rates（兜底限频没写进去）"; exit 1; }
+          echo "  ✅ cpu_max=${CPU_MAX_MHZ}MHz：DTB 高档 opp 已剔除，且有 assigned-clock-rates 兜底"
         fi
         for sym in CONFIG_PSTORE CONFIG_PSTORE_RAM; do
           grep -qE "^${sym}=y" "$GITHUB_WORKSPACE/kernel/configs/rk3188_defconfig" \
