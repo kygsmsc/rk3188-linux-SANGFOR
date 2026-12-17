@@ -80,6 +80,21 @@ on:
         required: false
         default: '1G'
 
+      # ---- 图形与硬解开关（默认开；关掉即回到最瘦的主线内核）----
+      # 打开：内核编 lima、DTS 保留 &gpu、rootfs 里烘进 Mesa 五包（约 25MB），
+      #        刷完就有 /dev/dri/renderD128 与 H.264 解码器。
+      # 关掉：以上三项全部不出现，产物与稳定版内核/rootfs 等价，便于 A/B 对照。
+      mali400:
+        description: '启用 Mali-400 GPU（lima + DTS &gpu + Mesa 用户态 5 包一同打进固件）'
+        required: false
+        type: boolean
+        default: true
+      hantro:
+        description: '启用 RK3188 VPU 硬解（hantro/verisilicon，H.264 解码）'
+        required: false
+        type: boolean
+        default: true
+
 permissions:
   contents: write
 
@@ -188,6 +203,13 @@ jobs:
       MINIMAL_MODE: ${{ inputs.minimal_mode }}
       ROOTFS_SIZE: ${{ inputs.rootfs_size }}
 
+      # 两个勾选统一归一化成字符串 "true"/"false"。
+      # 为什么不用 ${{ inputs.mali400 }} 直接落 env：boolean 输入在表达式里是布尔，
+      # 万一哪天加了 push 触发（没有 inputs）就变成 null，会被判成"关"。
+      # 这里显式写"只有明确为 false 才算关"，其余一律 true，默认值就稳了。
+      ENABLE_MALI400: ${{ (inputs.mali400 == false || inputs.mali400 == 'false') && 'false' || 'true' }}
+      ENABLE_HANTRO: ${{ (inputs.hantro == false || inputs.hantro == 'false') && 'false' || 'true' }}
+
     steps:
     - name: 1. 检出代码
       uses: actions/checkout@v4
@@ -289,6 +311,9 @@ jobs:
         export ARMBIAN_BRANCH="${ARMBIAN_BRANCH}"
         export MIRROR="${MIRROR}"
         export MINIMAL_MODE="${MINIMAL_MODE}"
+        # 图形开关：只有 mali400=on 才把 Mesa 五包烘进 rootfs.img；
+        # 关掉时 rootfs 与稳定版等价（少这五包），开关不落在镜像里就没意义。
+        export INSTALL_MESA="${ENABLE_MALI400}"
         export ROOT_PASSWORD="${ROOT_PASSWORD}"
         export CUSTOM_MAC="${CUSTOM_MAC}"
         # 固定 MAC 的单一来源：workflow 的 custom_mac，空则用默认值。
@@ -316,6 +341,33 @@ jobs:
         cd "linux-${KERNEL_VERSION}"
 
         cp "$GITHUB_WORKSPACE/kernel/configs/rk3188_defconfig" "arch/${ARCH}/configs/rk3188_defconfig"
+
+        # ========================================================
+        # 可选开关：Mali-400 GPU / VPU 硬解（workflow_dispatch 的两个勾选，默认开）
+        #
+        # defconfig 里这两组符号是"打开"状态；关掉时在 defconfig 副本上改回
+        # not set，再进 make —— 内核就回到最瘦形态，不产出 /dev/dri，也不编 hantro。
+        # 为什么改 defconfig 而不是事后 sed .config：.config 是 Kconfig 的产物，
+        # 手改会绕过依赖检查（见下面"sed 直接改 .config"的历史事故注释）。
+        # ========================================================
+        DEFCFG="arch/${ARCH}/configs/rk3188_defconfig"
+        kc_off() {
+          sed -i "/^$1=/d" "$DEFCFG"
+          grep -q "^# $1 is not set" "$DEFCFG" || printf '# %s is not set\n' "$1" >> "$DEFCFG"
+        }
+        if [ "${ENABLE_MALI400}" = "true" ]; then
+          echo "  · mali400 = on ：lima 编入内核，DTS 保留 &gpu"
+        else
+          kc_off CONFIG_DRM_LIMA
+          echo "  · mali400 = off：CONFIG_DRM_LIMA 已关，不产出 /dev/dri"
+        fi
+        if [ "${ENABLE_HANTRO}" = "true" ]; then
+          echo "  · hantro  = on ：rk3066-vpu 解码器编入"
+        else
+          kc_off CONFIG_VIDEO_HANTRO_ROCKCHIP
+          kc_off CONFIG_VIDEO_HANTRO
+          echo "  · hantro  = off：VPU 解码器不编"
+        fi
         make ARCH="${ARCH}" CROSS_COMPILE="${CROSS_COMPILE}" rk3188_defconfig
 
         # ========================================================
@@ -497,6 +549,30 @@ jobs:
         echo "  ✅ CMA default = 64MB"
 
         # ========================================================
+        # 图形与硬解开关的双向断言
+        #   DRM_LIMA      = Mali-400 渲染（lima，Mesa 侧配 kmsro + rockchip 显示）
+        #   VIDEO_HANTRO  = rk3066-vpu 的 V4L2 解码器（H.264）
+        # 打开时必须真的编进去（缺一个就等于白刷）；
+        # 关掉时必须真的是 not set（"关了还编进内核"就是假瘦身）。
+        # ========================================================
+        if [ "${ENABLE_MALI400}" = "true" ]; then
+          grep -q "^CONFIG_DRM_LIMA=[ym]" .config || { echo "❌ mali400=on 但 CONFIG_DRM_LIMA 没编进内核"; exit 1; }
+          echo "  ✅ CONFIG_DRM_LIMA=$(grep -m1 '^CONFIG_DRM_LIMA=' .config | cut -d= -f2)"
+        else
+          grep -q "^# CONFIG_DRM_LIMA is not set" .config || { echo "❌ mali400=off 但 CONFIG_DRM_LIMA 仍被打开"; exit 1; }
+          echo "  ✅ CONFIG_DRM_LIMA 已关（mali400=off）"
+        fi
+        if [ "${ENABLE_HANTRO}" = "true" ]; then
+          for sym in CONFIG_VIDEO_HANTRO CONFIG_VIDEO_HANTRO_ROCKCHIP; do
+            grep -q "^${sym}=[ym]" .config || { echo "❌ hantro=on 但 ${sym} 未生效"; exit 1; }
+            echo "  ✅ ${sym}=$(grep -m1 "^${sym}=" .config | cut -d= -f2)"
+          done
+        else
+          grep -q "^# CONFIG_VIDEO_HANTRO is not set" .config || { echo "❌ hantro=off 但 VIDEO_HANTRO 仍被打开"; exit 1; }
+          echo "  ✅ VIDEO_HANTRO 已关（hantro=off）"
+        fi
+
+        # ========================================================
         # 内核侧性能三项：自解压 LZ4 / zram 内建 / 默认 BBR
         # 共同点：都只动代码与默认值，不改命令行、不改分区、不改时序，
         # 出问题都能靠"换回上一版 boot.img"整机回退。
@@ -596,6 +672,27 @@ jobs:
         PY
 
         cp "$GITHUB_WORKSPACE/kernel/dts/"*.dts "arch/${ARCH}/boot/dts/rockchip/"
+
+        # ========================================================
+        # 可选开关：&gpu 只在 mali400=on 时保留
+        # 上游 rk3xxx.dtsi 的 gpu@10090000 默认 disabled；仓库 DTS 末尾追加了
+        # 一段 &gpu { status = "okay"; } 作为开关落点。关掉时把这段整块删掉，
+        # 板级 DTS 就等于"上游默认 disabled"，不必另存一份 DTS。
+        # 删的是树内副本（编译用），仓库里那份保持原样 —— 开关的痕迹留在源码。
+        # 720p 副本从这份树内 DTS 派生，所以顺序上必须在这里先处理。
+        # ========================================================
+        if [ "${ENABLE_MALI400}" != "true" ]; then
+          python3 - "arch/${ARCH}/boot/dts/rockchip/${BOARD}.dts" <<'GPUSET'
+        import re, sys
+        p = sys.argv[1]
+        s = open(p, encoding='utf-8').read()
+        new, n = re.subn(r'\n&gpu\s*\{\s*status\s*=\s*"okay"\s*;\s*\};', '', s)
+        if n != 1:
+            raise SystemExit('FAIL: &gpu 关闭失败（命中 %d 次，应恰好 1 次）' % n)
+        open(p, 'w', encoding='utf-8').write(new)
+        print('  ✅ mali400=off：树内 DTS 已删 &gpu 覆盖块（回到上游 disabled）')
+        GPUSET
+        fi
 
         # ========================================================
         # 
@@ -1248,7 +1345,7 @@ jobs:
         # DTS 里不许再出现 no-map 死预留（ion/framebuffer 那 322MB 已删）
         # 先剥注释再匹配：DTS 注释里记录了"试过这三块、地址是多少"，
         # 直接 grep 整份文件会把注释当证据（eMMC 的 DDR 断言就踩过这个坑）。
-        python3 - "$GITHUB_WORKSPACE/kernel/dts/rk3188-adesk-std.dts" <<'DTSMEM'
+        python3 - "$GITHUB_WORKSPACE/kernel/dts/rk3188-adesk-std.dts" /tmp/chk-dtb.dts "${ENABLE_MALI400}" <<'DTSMEM'
         import sys, re
         src = open(sys.argv[1], encoding='utf-8').read()
         src = re.sub(r'/\*.*?\*/', '', src, flags=re.S)
@@ -1257,6 +1354,25 @@ jobs:
             print('❌ DTS 代码里又有 no-map / ion / framebuffer 预留（会白吃内存）')
             sys.exit(1)
         print('  ✅ DTS 无 no-map 死预留（ion/framebuffer 已删）')
+
+        # 图形开关的双向断言：看的是编译出来的 DTB，不是源码里的字符串。
+        # 这样"defconfig 打开了但 DTS 没开"这种半截状态也会被拦下。
+        mali_on = (sys.argv[3] == 'true')
+        dtb = open(sys.argv[2], encoding='utf-8', errors='replace').read()
+        m = re.search(r'gpu@10090000\s*\{(.*?)\n\s*\};', dtb, re.S)
+        if not m:
+            print('❌ DTB 里找不到 gpu@10090000 节点')
+            sys.exit(1)
+        body = m.group(1)
+        st = re.search(r'status\s*=\s*"([A-Za-z]+)"', body)
+        status = st.group(1) if st else 'okay'
+        if mali_on and status != 'okay':
+            print('❌ mali400=on 但 DTB 里 gpu 是 %s（lima 拿不到渲染节点）' % status)
+            sys.exit(1)
+        if (not mali_on) and status == 'okay':
+            print('❌ mali400=off 但 DTB 里 gpu 仍是 okay')
+            sys.exit(1)
+        print('  ✅ gpu 节点 status = %s（与 mali400=%s 一致）' % (status, sys.argv[3]))
         DTSMEM
 
         # ========================================================
@@ -1556,10 +1672,23 @@ jobs:
             fail.append('zram 不是 768M（内存宽裕后应加大压缩 swap）')
         if 'irq-affinity.service' not in src or 'smp_affinity' not in src:
             fail.append('缺 irq-affinity（中断还全压在 CPU0）')
+        # eMMC 的中断名是 dw-mci（DW MMC 用驱动名注册，不含 mmc 字样），
+        # 规则里只写 mmc 等于一条都匹配不上 —— 实机踩过，钉住。
+        if 'assign "mmc|dw-mci" 4' not in src:
+            fail.append('irq-affinity 的 eMMC 规则没带 dw-mci（匹配不到这个中断）')
         if 'noatime,commit=60' not in src:
             fail.append('fstab 没加 commit=60（eMMC 每 5 秒刷一次盘）')
         if 'MALLOC_ARENA_MAX=2' not in src:
             fail.append('缺 MALLOC_ARENA_MAX=2（glibc arena 会白吃内存）')
+        # 图形开关：Mesa 五包必须被 INSTALL_MESA 包住（关掉时不许无条件安装），
+        # 装完必须校验 lima_dri.so —— mesa 包里没有 lima 就等于白装。
+        if 'INSTALL_MESA' not in src:
+            fail.append('rootfs 里没有 INSTALL_MESA 开关（Mesa 会被无条件安装）')
+        for pkg in ('libgl1-mesa-dri', 'libegl1', 'libegl-mesa0', 'libgles2', 'libgbm1'):
+            if pkg not in src:
+                fail.append('缺 Mesa 包 %s' % pkg)
+        if 'lima_dri.so' not in src:
+            fail.append('装完没有校验 lima_dri.so（lima 可能不在包里）')
         for key in ('KERNEL=="mmcblk*"', 'ATTR{queue/scheduler}="none"'):
             if key not in src:
                 fail.append('IO 调度规则缺 %s' % key)
