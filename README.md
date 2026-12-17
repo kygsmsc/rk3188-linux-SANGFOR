@@ -1,3 +1,12 @@
+> **本仓库是"图形与硬解开关版"：默认打开，可在 Actions 面板一键关掉。**
+> 两个勾选（`mali400` / `hantro`）默认 `yes`，一次构建就把三处一起带上：
+> `CONFIG_DRM_LIMA=y`（或 `VIDEO_HANTRO(_ROCKCHIP)=m`）、板级 DTS 的
+> `&gpu { status = "okay"; }`、以及 rootfs 里烘进 Mesa 五包（约 25MB，
+> `libgl1-mesa-dri/libegl1/libegl-mesa0/libgles2/libgbm1`）。
+> 关掉任一项，对应部分在构建期就不出现，产物回到"性能收口·稳定增强"版形态，
+> CI 会按开关做双向断言（开=必须编进去，关=必须真的没有）。
+> 测试步骤与回退方法见 `docs/试验-图形与硬解.md`。
+
 # RK3188 瘦终端 Linux 移植（aDesk-STD-200H-s / WI3310A_V20）
 
 把一台 RK3188 瘦终端（1GB DDR3 / 4GB eMMC / 无 WiFi 贴片）刷成能跑 CWNAS 的
@@ -28,7 +37,8 @@ rootfs 里不放任何硬件相关脚本。
 │   └── parameter-1cpu.txt        单核对照（主参数 + maxcpus=1）
 ├── tools/
 │   ├── mkinitramfs.py            造/校验救援 initramfs
-│   └── inspect_rk_img.sh         镜像体检（ANDROID! 头、CMDLINE、分区）
+│   ├── inspect_rk_img.sh         镜像体检（ANDROID! 头、CMDLINE、分区）
+│   └── gpu-check.sh              板上自查：/dev/dri、lima 日志、Mesa、硬解节点
 └── docs/
     ├── 移植总纲.md               原厂取证、上电时序、各硬件方案、构建与刷机
     ├── 验收与问题.md             逐项验收命令 + 已知问题与结论

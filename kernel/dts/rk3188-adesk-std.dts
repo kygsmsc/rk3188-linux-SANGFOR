@@ -952,3 +952,25 @@
 &wdt {
 	status = "okay";
 };
+
+
+/* ============================================================
+ * 试验开关：Mali-400 GPU（lima）
+ * ------------------------------------------------------------
+ * 主线的 gpu@10090000（rk3xxx.dtsi）默认 status = "disabled"：
+ * 上游已经把地址、时钟（ACLK_GPU 同时作 bus/core）、复位 SRST_GPU、
+ * gp + gpmmu + pp0..pp3（含各自 mmu）共 10 个中断、RK3188_PD_GPU
+ * 电源域都写好了，只是没人在这块板上验证过，所以默认关着。
+ *
+ * 打开它 + CONFIG_DRM_LIMA，才会有 /dev/dri/renderD128 这个渲染节点；
+ * 显示仍旧走原来的 VOP，lima 只负责画，显示由 kmsro 配对。
+ *
+ * 注意：ACLK_GPU 的 assigned-clock-rates 还是上游默认的 100MHz。
+ * 跑通后再抬到 400MHz；抬之前先确认 dclk_lcdc0 仍是 148.5MHz、
+ * eMMC 仍是 48MHz —— 改 GPU 时钟可能动到 GPLL，而 dclk 正是 GPLL/6。
+ *
+ * 回退：把 status 改回 "disabled"（或刷回稳定版包）。
+ * ============================================================ */
+&gpu {
+	status = "okay";
+};

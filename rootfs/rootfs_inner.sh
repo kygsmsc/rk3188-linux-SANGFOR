@@ -143,6 +143,38 @@ apt-get install -y -qq --no-install-recommends \
   util-linux usbutils dosfstools ntfs-3g exfat-fuse eject i2c-tools gpiod \
   alsa-utils
 
+# ============================================================
+# Mali-400 的用户态（可选：build.yml 里的 mali400 勾选，默认开）
+# ------------------------------------------------------------
+# 内核 lima 只提供 /dev/dri/renderD128，真正画图还得靠 Mesa 的 lima 驱动。
+# Ubuntu/Debian 的 armhf libgl1-mesa-dri 里已经带着 lima_dri.so
+# （它是合并库 armada-drm_dri.so 的硬链接，入口符号
+#  __driDriverGetExtensions_lima），所以不需要自己编 Mesa，装包即可。
+# 配套还要三个前端：
+#   libegl1 + libegl-mesa0  EGL 加载器与实现（kmscube / 任何 GL 程序都走它）
+#   libgles2                GLESv2 的 glvnd 分派
+#   libgbm1                 直接分配 DRM buffer（kmscube 的显示后端）
+# 五个包合计约 25MB，全落在 eMMC 上；勾选关掉时这里一行都不执行。
+# ============================================================
+if [ "${INSTALL_MESA:-no}" = "yes" ]; then
+    apt-get install -y -qq --no-install-recommends \
+      libgl1-mesa-dri libegl1 libegl-mesa0 libgles2 libgbm1
+    DRI_DIR="$(ls -d /usr/lib/*-linux-gnueabihf/dri 2>/dev/null | head -1)"
+    if [ -z "${DRI_DIR}" ] || [ ! -e "${DRI_DIR}/lima_dri.so" ]; then
+        echo "❌ Mesa 已装但找不到 ${DRI_DIR}/lima_dri.so（这个包不带 lima）"
+        exit 1
+    fi
+    # 不依赖 readelf（binutils 不一定在镜像里），直接在 .so 里搜符号名：
+    # 动态符号表的名字是明文串，grep -a 就够。
+    if ! grep -aq __driDriverGetExtensions_lima "$(readlink -f "${DRI_DIR}/lima_dri.so")"; then
+        echo "❌ lima_dri.so 存在但没有 __driDriverGetExtensions_lima 符号"
+        exit 1
+    fi
+    echo "==> Mesa lima 就绪：${DRI_DIR}/lima_dri.so（$(du -sh "${DRI_DIR}" | cut -f1)）"
+else
+    echo "==> Mesa 未安装（INSTALL_MESA=no）：只有内核 /dev/dri 节点，没有 GL 驱动"
+fi
+
 # 音量与开机预热都由内核 + DTS 完成，rootfs 不再装任何音频辅助脚本：
 #   默认音量   DTS 的 everest,dac-volume-reg（es8316 驱动 probe 时写寄存器）
 #   音量保持   驱动在解除静音时把 regmap 缓存刷回芯片
@@ -367,7 +399,7 @@ assign() {
         echo "$mask" > "/proc/irq/$irq/smp_affinity" 2>/dev/null
     done
 }
-assign mmc 4     # eMMC -> CPU2
+assign "mmc|dw-mci" 4     # eMMC -> CPU2（中断名是 dw-mci，不含 mmc 字样）
 assign eth 2     # emac -> CPU1
 assign dwc2 8    # usb  -> CPU3
 exit 0
