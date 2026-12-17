@@ -443,6 +443,18 @@ cat > /etc/systemd/system.conf.d/10-malloc-arena.conf << 'MALLOC'
 [Manager]
 DefaultEnvironment="MALLOC_ARENA_MAX=2"
 MALLOC
+
+# ---- systemd 自身日志同时进 /dev/kmsg ----
+# 为什么：内核把 init 交给 /sbin/init 之后，systemd 的 job 状态行默认只写
+# /dev/console（= 最后一个 console=，这台机器是 tty0 屏幕），串口上就一片空白。
+# 开机前 300ms 内卡死时，串口只能看到 "Run /sbin/init" 一行，什么线索都没有。
+# LogTarget=kmsg 让 systemd 的日志同时落在内核环形缓冲里，TTL 直接可见。
+# 代价：kmsg 里多几百行；journal 仍会从 /dev/kmsg 抓到，不丢。
+cat > /etc/systemd/system.conf.d/50-log-kmsg.conf << 'LOGK'
+[Manager]
+LogTarget=kmsg
+LogLevel=info
+LOGK
 grep -q '^MALLOC_ARENA_MAX=' /etc/environment 2>/dev/null \
   || echo 'MALLOC_ARENA_MAX=2' >> /etc/environment
 
@@ -498,23 +510,28 @@ elif [ "$mod" != "$run" ]; then
     msg="KREL MISMATCH: kernel $run vs /lib/modules $mod -> boot.img and rootfs.img are from DIFFERENT builds, all =m drivers (ethernet, vpu) will NOT load"
 fi
 [ -z "$msg" ] && exit 0
-printf '%s\n' "$msg" > /dev/kmsg 2>/dev/null || true
-printf '!! %s\n' "$msg" > /dev/console 2>/dev/null || true
+# 只写 /dev/kmsg（非阻塞，且内核会同时广播到 ttyS2 与 tty0）。
+# 不写 /dev/console：那是阻塞式字符设备，console 未就绪时会把这个 oneshot
+# 挂死，进而挂死整条开机链。
+printf '!! %s\n' "$msg" > /dev/kmsg 2>/dev/null || true
 exit 0
 KREL
 chmod 755 /usr/local/sbin/krel-check.sh
 
 cat > /etc/systemd/system/krel-check.service << 'KRELSVC'
+# 刻意"只排在 basic.target 之后、不排在任何东西之前"：它只是个提示器，
+# 只要没有单元排在它后面，它卡住就卡不住任何人。
+# 上一版用 DefaultDependencies=no 并排在被拉起的 target 之前，等于把自己
+# 放进了开机主链上，一旦它卡住（写 /dev/console 时 console 还没就绪），
+# 整机就静默停在这一步 —— 这次冷启动 4/5 卡死就是从这个形状查出来的。
 [Unit]
 Description=kernel release vs /lib/modules consistency check
-DefaultDependencies=no
-After=local-fs.target
-Before=multi-user.target
-
+After=basic.target
 [Service]
 Type=oneshot
 ExecStart=/usr/local/sbin/krel-check.sh
-StandardOutput=journal+console
+TimeoutStartSec=20
+StandardOutput=journal
 
 [Install]
 WantedBy=multi-user.target
