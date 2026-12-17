@@ -1403,6 +1403,10 @@ jobs:
             || { echo "❌ defconfig 缺 ${sym}=y（ramoops 节点会变成空壳）"; exit 1; }
         done
         echo "  ✅ defconfig PSTORE + PSTORE_RAM 都已编入"
+        # 死机取证：D 状态任务卡超过 120s 必须由内核自己打栈。
+        # 没有它，冷启动在 init 移交后静默停住时，串口上一个字都不会多。
+        grep -qE '^CONFIG_DETECT_HUNG_TASK=y' "$GITHUB_WORKSPACE/kernel/configs/rk3188_defconfig"           || { echo "❌ defconfig 没开 DETECT_HUNG_TASK（卡死时没人打栈）"; exit 1; }
+        echo "  ✅ defconfig DETECT_HUNG_TASK=y"
 
         # rootfs 侧三处防回归：kmscube 必须随 Mesa 一起装（板上不再 apt）、
         # 看门狗必须是 60s（30s 会误杀 apt 的长停顿）、版本一致性自检必须在。
@@ -1413,7 +1417,14 @@ jobs:
           || { echo "❌ 看门狗不是 60s（30s 会在大批量写盘时误复位）"; exit 1; }
         grep -qF 'krel-check.service' "$GITHUB_WORKSPACE/rootfs/rootfs_inner.sh" \
           || { echo "❌ 没有 krel-check（boot/rootfs 混搭时没人报警）"; exit 1; }
-        echo "  ✅ rootfs：kmscube 随包 + 看门狗 60s + krel 自检"
+        # 任何 unit 都不许把自己排在被自己拉起的 target 前面（会挡整条开机链）
+        grep -qF 'Before=multi-user.target' "$GITHUB_WORKSPACE/rootfs/rootfs_inner.sh" \
+          && { echo "❌ 有 unit 用 Before=multi-user.target（会挡登录，krel 的旧写法就是这样）"; exit 1; }
+        grep -qF 'TimeoutStartSec=20' "$GITHUB_WORKSPACE/rootfs/rootfs_inner.sh" \
+          || { echo "❌ krel-check 没有超时（卡住就无限等）"; exit 1; }
+        grep -qF 'LogTarget=kmsg' "$GITHUB_WORKSPACE/rootfs/rootfs_inner.sh" \
+          || { echo "❌ systemd 日志没走 kmsg（挂死时串口看不到 systemd 轨迹）"; exit 1; }
+        echo "  ✅ rootfs：kmscube 随包 + 看门狗 60s + krel 自检 + 日志进 kmsg"
         # DTS 里不许再出现 no-map 死预留（ion/framebuffer 那 322MB 已删）
         # 先剥注释再匹配：DTS 注释里记录了"试过这三块、地址是多少"，
         # 直接 grep 整份文件会把注释当证据（eMMC 的 DDR 断言就踩过这个坑）。
