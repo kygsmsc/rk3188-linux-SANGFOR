@@ -1734,7 +1734,7 @@ jobs:
             if key not in src:
                 fail.append('缺少 %s' % key)
         # 看门狗接管（dw_wdt + systemd 喂狗）。串口心跳等调试打点不许再回来。
-        for key in ('watchdog0', 'RuntimeWatchdogSec=30s'):
+        for key in ('watchdog0', 'RuntimeWatchdogSec=60s'):
             if key not in src:
                 fail.append('缺少 %s' % key)
         # eMMC 走 none 调度 + 512KB 预读：udev 规则必须真落盘，且只认 mmcblk*
@@ -1759,7 +1759,7 @@ jobs:
         # 只认一个字符串就会踩"上层给 true、这里判 yes"的坑，必须兼容三种写法。
         if 'yes|YES|true|TRUE|1' not in src:
             fail.append('MESA_ON 没兼容 yes/true/1（拼写不一致会静默漏装 Mesa）')
-        for pkg in ('libgl1-mesa-dri', 'libegl1', 'libegl-mesa0', 'libgles2', 'libgbm1'):
+        for pkg in ('libgl1-mesa-dri', 'libegl1', 'libegl-mesa0', 'libgles2', 'libgbm1', 'kmscube'):
             if pkg not in src:
                 fail.append('缺 Mesa 包 %s' % pkg)
         if 'lima_dri.so' not in src:
