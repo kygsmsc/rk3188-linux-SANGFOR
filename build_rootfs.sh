@@ -342,9 +342,17 @@ audit_rootfs() {
            usr/local/sbin/zram-swap.sh usr/local/sbin/irq-affinity.sh \
            usr/local/sbin/cpu-governor.sh etc/sysctl.d/99-lowmem.conf \
            usr/local/sbin/dns-sync.sh etc/systemd/system/rk3188-dns-sync.service \
-           etc/systemd/system/rk3188-dns-sync.timer; do
+           etc/systemd/system/rk3188-dns-sync.timer \
+           usr/local/sbin/grow-rootfs.sh etc/systemd/system/rk3188-growfs.service; do
     [ -e "$MNT/$f" ] || { echo "❌ 缺 /$f"; FAIL=1; }
   done
+  # 首次启动自动扩盘：服务必须已 enable（multi-user.target.wants 下的软链），
+  # 否则刷完还是 1G，用户还得手动跑一次
+  [ -L "$MNT/etc/systemd/system/multi-user.target.wants/rk3188-growfs.service" ] \
+    || { echo "❌ rk3188-growfs.service 没被 enable（缺 multi-user.target.wants 软链）"; FAIL=1; }
+  grep -q 'ConditionPathExists=!/var/lib/rk3188/rootfs-grown' \
+    "$MNT/etc/systemd/system/rk3188-growfs.service" 2>/dev/null \
+    || { echo "❌ growfs 服务缺「只做一次」的条件（应看 /var/lib/rk3188/rootfs-grown）"; FAIL=1; }
   if [ -L "$MNT/etc/resolv.conf" ]; then
     echo "❌ /etc/resolv.conf 是符号链接（应是由 dns-sync 维护的普通文件）"
     FAIL=1
@@ -977,28 +985,131 @@ for u in snapd.service snapd.socket snapd.seeded.service \
 done
 run systemctl disable systemd-timesyncd.service 2>/dev/null || true
 
-echo "===== 16. 手动扩盘脚本（不进启动路径）====="
-# 2G 镜像刷进 4G eMMC 后，根分区还有余量；要扩就手动跑一次。
-# 不写 fstab x-systemd.growfs：那会把"扩盘 + 并发写 eMMC"塞进 boot。
+echo "===== 16. 首次启动自动扩盘（只扩一次）====="
+# 镜像 1G，刷进 4G eMMC 后分区已占满盘（parameter.txt 的 blkdevparts=-@24M），
+# 只有文件系统还按 1G 的尺寸，所以第一次开机把 ext4 扩到分区尾。
+#
+# 为什么不用 fstab 的 x-systemd.growfs：那是在 mount 时同步执行，会把扩盘塞进挂载
+# 路径，历史上造成过 9.8s 硬冻结。这里改成独立的 oneshot，挂在 local-fs 之后、
+# multi-user 之前，扩完写状态文件，第二次开机 ConditionPathExists 直接跳过。
 cat > "$SH/grow-rootfs.sh" <<'EOF'
 #!/bin/sh
-set -e
-grow() {
-  if [ -x /usr/lib/systemd/systemd-growfs ]; then
-    /usr/lib/systemd/systemd-growfs /
-  elif command -v resize2fs >/dev/null 2>&1; then
-    resize2fs "$(findmnt -no SOURCE /)"
-  else
-    echo "没有 systemd-growfs / resize2fs" >&2; return 1
-  fi
+# 首次启动把根 ext4 扩到分区大小。
+#   grow-rootfs          手动跑：不管状态文件，能扩就扩
+#   grow-rootfs --once   开机服务跑：扩过 / 本来就占满就直接退
+set -eu
+
+STATE_DIR=/var/lib/rk3188
+STATE=$STATE_DIR/rootfs-grown
+MODE=${1:-}
+
+log() {
+  _m="grow-rootfs: $*"
+  printf '%s\n' "$_m"
+  if [ -w /dev/kmsg ]; then printf '%s\n' "$_m" > /dev/kmsg 2>/dev/null || true; fi
 }
+
+dev_size() { blockdev --getsize64 "$1" 2>/dev/null || stat -c %s "$1"; }
+
+fs_size() {
+  dumpe2fs -h "$1" 2>/dev/null | awk -F: '
+    /^Block count:/ { gsub(/ /, "", $2); c = $2 }
+    /^Block size:/  { gsub(/ /, "", $2); s = $2 }
+    END { if (c != "" && s != "") print c * s; else exit 1 }'
+}
+
+# 状态文件写不进去不算失败：写失败只会导致下次开机再判一次（已占满就秒退），
+# 但绝不能让 mkdir/printf 的失败把整个服务判红（那样 state 反而永远写不上）。
+save_state() {
+  mkdir -p "$STATE_DIR" 2>/dev/null || true
+  printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" > "$STATE" 2>/dev/null \
+    || log "⚠️ 状态文件写不进去（$STATE），下次开机会再判一次"
+}
+
+ROOT_SRC=$(findmnt -no SOURCE / 2>/dev/null || true)
+if [ -z "${ROOT_SRC:-}" ] || [ ! -b "$ROOT_SRC" ]; then
+  log "根不是块设备（${ROOT_SRC:-空}），跳过"
+  exit 0
+fi
+
+if [ "$MODE" = "--once" ] && [ -e "$STATE" ]; then
+  log "已经扩过（见 $STATE），本次不动"
+  exit 0
+fi
+
+DEV=$(dev_size "$ROOT_SRC") || { log "读不到分区大小"; exit 1; }
+FS=$(fs_size "$ROOT_SRC")   || { log "读不到 ext4 参数（非 ext4？）"; exit 0; }
+
+# ext4 扩到分区末尾会吃掉几个块做元数据，留 1MiB 容差判定"已经占满"
+if [ "$FS" -ge $((DEV - 1048576)) ]; then
+  log "文件系统已占满分区（$FS / $DEV 字节），无需扩容"
+  save_state "noop $FS $DEV"
+  exit 0
+fi
+
+# 分区本身没到盘尾时才需要挪分区表（本方案 blkdevparts 已到盘尾，通常不触发）
+if command -v growpart >/dev/null 2>&1; then
+  # 只削末尾的「pN」或「N」，不能连着削两次：mmcblk1p1 削一次得 mmcblk1，
+  # 再削末尾数字就成了 mmcblk，growpart 会拿到一个不存在的盘
+  PARENT=$(printf '%s' "$ROOT_SRC" | sed -E 's/(p)?[0-9]+$//')
+  NUM=$(printf '%s' "$ROOT_SRC" | sed 's/.*[^0-9]//')
+  if [ -n "$PARENT" ] && [ -n "$NUM" ]; then
+    growpart "$PARENT" "$NUM" >/dev/null 2>&1 || true
+    blockdev --rereadpt "$PARENT" >/dev/null 2>&1 || true
+    sleep 1
+  fi
+fi
+
+if ! command -v resize2fs >/dev/null 2>&1; then
+  log "没有 resize2fs（e2fsprogs 缺失），保持现状"
+  exit 1
+fi
+
+log "开始扩容：$FS → $DEV 字节（$ROOT_SRC）"
+if ! resize2fs -p "$ROOT_SRC"; then
+  log "resize2fs 失败，下次启动会再试（不写状态文件）"
+  exit 1
+fi
+NEW=$(fs_size "$ROOT_SRC" 2>/dev/null || echo "$FS")
+save_state "grown $FS $NEW $DEV"
+log "扩容完成：$FS → $NEW 字节，之后不再自动扩"
 df -h / | tail -1
-grow
-df -h / | tail -1
+exit 0
 EOF
 chmod +x "$SH/grow-rootfs.sh"
 ln -sf /usr/local/sbin/grow-rootfs.sh "$R/usr/bin/grow-rootfs" 2>/dev/null || \
   { mkdir -p "$R/usr/bin"; ln -sf /usr/local/sbin/grow-rootfs.sh "$R/usr/bin/grow-rootfs"; }
+mkdir -p "$R/var/lib/rk3188"
+
+cat > "$S/rk3188-growfs.service" <<'EOF'
+[Unit]
+Description=首次启动把根文件系统扩到分区大小（只做一次）
+Documentation=file:/usr/local/sbin/grow-rootfs.sh
+ConditionPathExists=!/var/lib/rk3188/rootfs-grown
+After=local-fs.target systemd-remount-fs.service
+Before=multi-user.target
+DefaultDependencies=no
+
+[Service]
+Type=oneshot
+# 前面加 - ：即便扩容失败也不许拦住启动；脚本自己不写状态文件，下次开机会再试
+ExecStart=-/usr/local/sbin/grow-rootfs.sh --once
+RemainAfterExit=yes
+TimeoutStartSec=120
+Nice=10
+IOSchedulingClass=idle
+StandardOutput=kmsg
+StandardError=kmsg
+
+[Install]
+WantedBy=multi-user.target
+EOF
+run systemctl enable rk3188-growfs.service
+# enable 在 chroot 里偶尔会因为镜像里的 systemctl 版本差异只打日志不建链，
+# 这里补一道：软链不在就手工建（指向 /etc/systemd/system 下的同名 unit）。
+mkdir -p "$S/multi-user.target.wants"
+[ -L "$S/multi-user.target.wants/rk3188-growfs.service" ] || \
+  ln -sf ../rk3188-growfs.service "$S/multi-user.target.wants/rk3188-growfs.service"
 
 echo "===== 17. 按原厂顺序补装模块 ====="
 # 原厂 TTL（见 docs/技术参考.md 第一节）的 probe 时刻：

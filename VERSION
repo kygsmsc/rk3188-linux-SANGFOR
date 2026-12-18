@@ -1,4 +1,4 @@
-规范版 v16
+规范版 v17
 kernel 6.12.117（页面可改）/ Ubuntu Base 22.04.5 或 Debian bookworm armhf
 v6: boot.img 头部校验改 8 字段
 v7: rootfs label 自检改 e2label + debugfs 关键文件检查
@@ -102,3 +102,20 @@ v16: 四项改动，内核与发行版逻辑一行未动。
        GPU —— 原厂五档只有频率有日志证据，电压表在板级 board file（编进 zImage），
        mali.ko 里没有数值；且 GPU 挂 GPLL、与 dclk_lcdc0 共用，配 OPP/改分频
        会把 GPLL 带偏导致显示掉。故保持单频，理由写进 docs/技术参考.md。
+2026-12-19
+v17: 首次启动自动扩容（只做一次）。
+     · 新增 rk3188-growfs.service（oneshot，After=local-fs.target /
+       Before=multi-user.target，DefaultDependencies=no），开机把根 ext4
+       resize2fs 到分区尾；完成后写 /var/lib/rk3188/rootfs-grown。
+     · 第二次开机靠两条路跳过：unit 的 ConditionPathExists=!<该文件>，
+       以及脚本自身的 --once 判断（双保险，任一在就秒退）。
+     · 不用 fstab 的 x-systemd.growfs：那条在 mount 阶段同步执行，
+       历史上冻过 9.8s；现在挂在挂载完成之后、multi-user 之前，
+       期间没有其它服务并发写 eMMC。
+     · 脚本带幂等与容错：先比 dev_size 与 fs_size（1MiB 容差），
+       已占满就只写 noop 状态不再动；resize2fs 失败不写状态、下次再试；
+       状态文件写不进去只告警，不让服务判红。
+       grow-rootfs 命令保留：无参数=无视状态强制再判一次。
+     · 审计新增两项：service 必须已 enable（multi-user.target.wants 软链）、
+       unit 必须带 ConditionPathExists=!/var/lib/rk3188/rootfs-grown。
+       正反例单测通过。脚本与 unit 里 systemctl enable 之后补手工软链兜底。

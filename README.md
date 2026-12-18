@@ -235,8 +235,9 @@ Releases 的说明正文就是包内那份 `构建说明.txt` 再加 `sha256 / �
 1. 进 loader 模式（按住 reset 上电，或短接），用 `RKDevTool` / `upgrade_tool`；
 2. `boot.img` 或 `boot-720p.img` → boot 分区（0x00008000@0x00002000），二选一；
 3. `rootfs.img` → rootfs 分区（从 24MB 起，`blkdevparts=mmcblk1:-@24M(rootfs)`）；
-   `rootfs.img` 只有 1G，而分区是"从 24MB 起到盘尾"（约 3.9G）：文件系统先按镜像大小用，
-   想把剩余空间吃下来，刷完在板上跑一次 `grow-rootfs`（`resize2fs` 在线扩，不进启动路径）。
+   `rootfs.img` 只有 1G，而分区是"从 24MB 起到盘尾"（约 3.9G）：**首次启动会自动扩一次**，
+   `rk3188-growfs.service` 在启动中期 `resize2fs` 到分区尾，扩完写 `/var/lib/rk3188/rootfs-grown`，
+   之后每次开机都跳过。不想等自动的可以手动 `grow-rootfs`（无参数=强制再试一次）。
 4. `parameter.txt` → parameter（loader 读 CMDLINE）。
    系统起不来时换成 `parameter-shell.txt`（`init=/bin/sh`），串口直接进 shell 修。
 
