@@ -1,8 +1,19 @@
-规范版 v8
-kernel 6.12.117 / Ubuntu Base 22.04.5 armhf
+规范版 v10
+kernel 6.12.117（页面可改）/ Ubuntu Base 22.04.5 或 Debian bookworm armhf
 v6: boot.img 头部校验改 8 字段
 v7: rootfs label 自检改 e2label + debugfs 关键文件检查
-v8: 构建成功后自动发布到仓库 Releases（tag rk3188-<档位>-<策略>-r<run>），
-    说明正文含 sha256/大小/commit；同名 release 重跑先删再建
-    job 加 permissions: contents: write
+v8: 构建成功后自动发布到仓库 Releases（说明正文含 sha256/大小/commit）
+v9: 发行版 / 内核版本 / apt 源全部提成输入；Ubuntu 与 Debian 双 job 并行出包；
+    Debian 走 LXC 预构建 rootfs 并钉死快照（bookworm 20261217_05:34、trixie 20261217_05:41）；
+    rootfs 内 sources.list 按发行版生成，debian-security 由主源自动派生；
+    Ubuntu 按 SHA256SUMS 选真实文件名；板级 dtb 进 zip；
+    release 收尾改单字段 -q '.url'（修 v8 的 jq 未闭合报错）
+v10: 新增三个页面输入：root_password（默认 root123）、mac_addr（默认 02:ad:3e:31:88:01，
+     写进 DTS 的 local-mac-address 并在 dtb 里断言）、rootfs_size（默认 1G，
+     构建后按占用率报警/失败）；
+     Debian 加精简段（ifupdown/cron/rsyslog/logrotate/man-db/manpages/apt-listchanges
+     按需卸载 + autoremove --purge），与 Ubuntu Base 的起步状态对齐；
+     工程瘦身：build_rootfs.sh + rootfs/common.sh + rootfs/rootfs_inner.sh 合成单文件
+     build_rootfs.sh（--inner 在 chroot 内执行自己）；四个补丁合并成两个；
+     两篇文档合并成 docs/技术参考.md；文件数 16 → 11
 2026-12-18

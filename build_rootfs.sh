@@ -1,31 +1,848 @@
 #!/bin/bash
 # =============================================================================
-# build_rootfs.sh — rootfs.img 构建入口（在 CI 里由 build.yml 调用）
+# build_rootfs.sh — rootfs.img 一条龙（单文件，三部分）
 #
-# 分层与原 common.sh 一致：
-#   common.sh        下载/校验、建镜像、挂载、发货前审计
-#   rootfs_inner.sh  chroot 内的全部配置
-#   build_rootfs.sh  串起来，并负责装内核模块、写构建戳、卸载、fsck
+#   一、公用层      环境变量、下载与校验、建 ext4 镜像、挂载、发货前审计
+#   二、chroot 内   全部系统配置：apt 源与基础包、发行版精简、串口/网络/看门狗、
+#                   性能与内存十二项调优、模块补装、SSH
+#   三、外层主流程  拉基础包 → 建镜像 → 挂载 → 进 chroot 配系统 → 装内核模块 →
+#                   写构建戳 → 容量检查 → 审计 → 卸载 → fsck
 #
-# 用法（本地也能跑，只要 loop 挂载可用）：
-#   ROOTFS_IMG=out/rootfs.img KERNEL_DIR=linux-6.12.117 ARCH=arm \
-#   INSTALL_MESA=yes CPU_MAX_MHZ=1416 bash build_rootfs.sh
+# 为什么合成一个文件：内层配置原本是 rootfs/rootfs_inner.sh，靠 cp 进 chroot 再执行；
+# 合并后同一个脚本带 --inner 参数进 chroot 执行自己，参数与配置只有一份，
+# 不会出现"外层改了、内层没跟上"的错位。
+#
+# 用法（CI 里由 build.yml 调用；本地只要 loop 挂载可用也能跑）：
+#   DISTRO=ubuntu CODENAME=jammy UBUNTU_VERSION=22.04.5 \
+#   ROOTFS_IMG=out/rootfs.img ROOTFS_SIZE=1G ROOT_PASSWORD=root123 \
+#   KERNEL_DIR=linux-6.12.117 ARCH=arm INSTALL_MESA=yes CPU_MAX_MHZ=1416 bash build_rootfs.sh
+#   DISTRO=debian DEBIAN_SUITE=bookworm DEBIAN_SNAPSHOT=20261217_05:34 …同上
+#
+# 本地自检（不需要 root、不碰宿主机，只写文件并回显命令）：
+#   TARGET_DIR=/tmp/rt DRY_RUN=1 bash build_rootfs.sh --inner
 # =============================================================================
 set -euo pipefail
+
+# 一律以脚本所在目录为相对基准：CACHE_DIR / out / KERNEL_DIR 都是相对它的。
+# --inner 时 $0 是 chroot 里的 /tmp/build_rootfs.sh，cd 到 /tmp 也无副作用（内层全用绝对路径）。
 cd "$(dirname "$0")"
 
-# shellcheck source=rootfs/common.sh
-. ./rootfs/common.sh
+# =============================================================================
+# 一、公用层：环境变量、下载校验、镜像挂载、发货前审计
+#
+# 两种发行版共用同一套流程，只在"拿基础 rootfs"这一步分叉：
+#   ubuntu  cdimage.ubuntu.com 的 ubuntu-base tar.gz（官方 SHA256SUMS 校验）
+#   debian  images.linuxcontainers.org 的 LXC rootfs.tar.xz（同目录 SHA256SUMS 校验）
+# Debian 走 LXC 是因为官方不提供现成的 armhf 最小 rootfs tar，debootstrap 在
+# 境外 runner 上又慢又不稳；LXC 的快照目录名本身就是版本号，钉死就不漂。
+# =============================================================================
 
+ROOTFS_IMG="${ROOTFS_IMG:-out/rootfs.img}"
+ROOTFS_SIZE="${ROOTFS_SIZE:-1G}"
+ROOTFS_LABEL="${ROOTFS_LABEL:-rootfs}"
+ROOTFS_DIR="${ROOTFS_DIR:-build_rootfs}"
+
+DISTRO="${DISTRO:-ubuntu}"                    # ubuntu | debian
+DISTRO_VER="${DISTRO_VER:-}"                  # 显示用：22.04.5 / bookworm
+
+UBUNTU_VERSION="${UBUNTU_VERSION:-22.04.5}"
+UBUNTU_ARCH="${UBUNTU_ARCH:-armhf}"
+
+DEBIAN_SUITE="${DEBIAN_SUITE:-bookworm}"
+DEBIAN_ARCH="${DEBIAN_ARCH:-armhf}"
+DEBIAN_SNAPSHOT="${DEBIAN_SNAPSHOT:-}"        # 空/latest = 现取最新；否则 YYYYMMDD_HH:MM
+DEBIAN_MIRROR="${DEBIAN_MIRROR:-https://mirrors.aliyun.com/debian}"
+LXC_BASE="${LXC_BASE:-https://images.linuxcontainers.org/images}"
+
+MIRROR="${MIRROR:-http://repo.huaweicloud.com/ubuntu-ports}"
+# 国内源在境外 runner 上偶发超时，失败自动退回官方源
+MIRROR_FALLBACK="${MIRROR_FALLBACK:-http://ports.ubuntu.com/ubuntu-ports}"
+
+TARGET_HOSTNAME="${TARGET_HOSTNAME:-rk3188}"
+TIMEZONE="${TIMEZONE:-Asia/Shanghai}"
+ROOT_PASSWORD="${ROOT_PASSWORD:-root123}"
+
+CPU_MAX_MHZ="${CPU_MAX_MHZ:-}"
+INSTALL_MESA="${INSTALL_MESA:-no}"
+INSTALL_SSH="${INSTALL_SSH:-yes}"
+DRY_RUN="${DRY_RUN:-0}"
+
+CACHE_DIR="${CACHE_DIR:-$(pwd)/cache}"
+SUDO="${SUDO:-sudo}"
+
+# 代号：Ubuntu 由版本号推，Debian 直接用 suite（bookworm/trixie）
+if [ -z "${CODENAME:-}" ]; then
+  case "$DISTRO" in
+    debian) CODENAME="${DEBIAN_SUITE}" ;;
+    *)
+      case "$UBUNTU_VERSION" in
+        20.04*) CODENAME="focal" ;;
+        22.04*) CODENAME="jammy" ;;
+        24.04*) CODENAME="noble" ;;
+        *)      CODENAME="jammy" ;;
+      esac
+      ;;
+  esac
+fi
+export CODENAME
+UBUNTU_CODENAME="$CODENAME"   # 旧名，--inner 里还有引用
+export UBUNTU_CODENAME
+
+BASE_URL="${BASE_URL:-https://cdimage.ubuntu.com/ubuntu-base/releases/${CODENAME}/release}"
+BASE_TARBALL="${BASE_TARBALL:-}"   # 由 fetch_base 解析出真实文件名
+
+export DEBIAN_FRONTEND=noninteractive
+export LC_ALL=C
+# 进 chroot 的"身份"变量全部显式导出，别让 --inner 拿到默认值
+export DISTRO DEBIAN_SUITE DEBIAN_MIRROR MIRROR MIRROR_FALLBACK
+export ROOT_PASSWORD TARGET_HOSTNAME TIMEZONE INSTALL_MESA INSTALL_SSH CPU_MAX_MHZ
+
+log()  { echo "==> $*"; }
+die()  { echo "❌ $*" >&2; exit 1; }
+
+# ---------------------------------------------------------------- 下载与校验
+# Ubuntu：按 SHA256SUMS 里真实存在的文件名选包，不靠"版本号猜文件名"
+fetch_ubuntu_base() {
+  local sums="$CACHE_DIR/SHA256SUMS.ubuntu"
+  mkdir -p "$CACHE_DIR"
+  ( cd "$CACHE_DIR"
+    wget -q -O "$sums" "${BASE_URL}/SHA256SUMS" || die "取不到 ${BASE_URL}/SHA256SUMS"
+
+    local pat files file expected
+    if echo "$UBUNTU_VERSION" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+      # 精确点版本：必须存在，不存在就明确报错
+      pat="^ubuntu-base-${UBUNTU_VERSION}-base-${UBUNTU_ARCH}\.tar\.gz$"
+      files=$(awk '{n=$2; sub(/^\*/,"",n); print n}' "$sums" | grep -E "$pat" || true)
+      [ -n "$files" ] || die "源里没有 ubuntu-base-${UBUNTU_VERSION}-base-${UBUNTU_ARCH}.tar.gz（试试只写 22.04）"
+      BASE_TARBALL="$files"
+    else
+      # 只给系列号：取该系列最大点版本（22.04 → 22.04.5）
+      pat="^ubuntu-base-${UBUNTU_VERSION}\.[0-9]+-base-${UBUNTU_ARCH}\.tar\.gz$"
+      BASE_TARBALL=$(awk '{n=$2; sub(/^\*/,"",n); print n}' "$sums" | grep -E "$pat" | sort -V | tail -1 || true)
+      [ -n "$BASE_TARBALL" ] || die "源里找不到 ${UBUNTU_VERSION}.x 的 armhf base 包"
+      log "按系列取到最新点版本：$BASE_TARBALL"
+    fi
+
+    expected=$(awk -v f="$BASE_TARBALL" '{n=$2; sub(/^\*/,"",n); if (n==f) print $1}' "$sums")
+    [ -n "$expected" ] || die "SHA256SUMS 里没有 $BASE_TARBALL 的哈希"
+
+    local url="${BASE_URL}/${BASE_TARBALL}"
+    if [ "$DRY_RUN" = "1" ]; then
+      log "[dry] 将下载 $url"
+      log "[dry] 期望 sha256 $expected"
+      return 0
+    fi
+
+    log "下载 ${BASE_TARBALL}"
+    # 缓存里先验完整性：截断的包解到一半才报错，最费时间
+    if [ -f "$BASE_TARBALL" ] && ! tar -tzf "$BASE_TARBALL" >/dev/null 2>&1; then
+      rm -f "$BASE_TARBALL"
+    fi
+    [ -f "$BASE_TARBALL" ] || wget -q -c --tries=5 --timeout=60 "$url" || die "下载失败：$url"
+    local actual
+    actual=$(sha256sum "$BASE_TARBALL" | cut -d' ' -f1)
+    [ "$actual" = "$expected" ] || die "sha256 不符：期望 $expected 实际 $actual"
+    log "sha256 校验通过"
+  ) || exit 1
+  [ "$DRY_RUN" = "1" ] || [ -s "$CACHE_DIR/$BASE_TARBALL" ] || die "base tar 缺失：$CACHE_DIR/$BASE_TARBALL"
+}
+
+# Debian：LXC 预构建 rootfs，快照目录钉死；同目录 SHA256SUMS 校验
+fetch_debian_rootfs() {
+  local base="${LXC_BASE}/debian/${DEBIAN_SUITE}/${DEBIAN_ARCH}/default"
+  local snap="$DEBIAN_SNAPSHOT"
+
+  if [ -z "$snap" ] || [ "$snap" = "latest" ]; then
+    log "解析 LXC 最新快照：$base/"
+    # 目录名在页面上是 %3A 形式，取出来还原成冒号
+    snap=$(wget -q -O - "$base/" 2>/dev/null \
+             | grep -oE '[0-9]{8}_[0-9]{2}%3A[0-9]{2}' | sort -V | tail -1 | sed 's/%3A/:/' || true)
+    [ -n "$snap" ] || die "取不到 ${base}/ 的快照列表（网络或路径不对）"
+    log "⚠️ 用的是最新快照 $snap —— 不可复现，正式出包请指定 debian_snapshot"
+  fi
+
+  local enc="${snap//:/%3A}"
+  local dir_url="${base}/${enc}"
+  local url="${dir_url}/rootfs.tar.xz"
+  BASE_TARBALL="debian-${DEBIAN_SUITE}-${DEBIAN_ARCH}-$(echo "$snap" | tr ':' '_').rootfs.tar.xz"
+
+  if [ "$DRY_RUN" = "1" ]; then
+    log "[dry] 将下载 $url"
+    log "[dry] 快照 $snap"
+    return 0
+  fi
+
+  mkdir -p "$CACHE_DIR"
+  ( cd "$CACHE_DIR"
+    local sums="SHA256SUMS.debian-${DEBIAN_SUITE}-$(echo "$snap" | tr ':' '_')"
+    wget -q -O "$sums" "${dir_url}/SHA256SUMS" || die "取不到 ${dir_url}/SHA256SUMS（快照名对吗？）"
+    local expected
+    expected=$(awk '{n=$2; sub(/^\*/,"",n); if (n=="rootfs.tar.xz") print $1}' "$sums")
+    [ -n "$expected" ] || die "SHA256SUMS 里没有 rootfs.tar.xz 的哈希"
+
+    log "下载 Debian $DEBIAN_SUITE $DEBIAN_ARCH rootfs（快照 $snap）"
+    if [ -f "$BASE_TARBALL" ] && ! xz -t "$BASE_TARBALL" >/dev/null 2>&1; then
+      rm -f "$BASE_TARBALL"
+    fi
+    if [ ! -f "$BASE_TARBALL" ]; then
+      if ! wget -q -c --tries=5 --timeout=120 "$url"; then
+        echo "❌ 下载失败：$url"
+        echo "   该 suite 现有快照（挑一个填进 debian_snapshot）："
+        wget -q -O - "$base/" 2>/dev/null \
+          | grep -oE '[0-9]{8}_[0-9]{2}%3A[0-9]{2}' | sort -V | tail -5 | sed 's/%3A/:/;s/^/     /'
+        exit 1
+      fi
+    fi
+    local actual
+    actual=$(sha256sum "$BASE_TARBALL" | cut -d' ' -f1)
+    [ "$actual" = "$expected" ] || die "sha256 不符：期望 $expected 实际 $actual"
+    xz -t "$BASE_TARBALL" >/dev/null 2>&1 || die "$BASE_TARBALL 解压自检失败（下载被截断？）"
+    log "sha256 + xz 自检通过"
+  ) || exit 1
+  [ -s "$CACHE_DIR/$BASE_TARBALL" ] || die "Debian rootfs 缺失：$CACHE_DIR/$BASE_TARBALL"
+}
+
+fetch_base() {
+  log "发行版：$DISTRO ${DISTRO_VER}（codename=$CODENAME）"
+  case "$DISTRO" in
+    ubuntu) fetch_ubuntu_base ;;
+    debian) fetch_debian_rootfs ;;
+    *) die "DISTRO=$DISTRO 不认识（ubuntu / debian）" ;;
+  esac
+}
+
+# ---------------------------------------------------------------- 仿真
+# x86_64 runner 上 chroot 进 armhf 根文件系统，必须靠 qemu-arm-static 做指令翻译；
+# runner 默认不带，缺了整个 chroot 一步都跑不动（报 Exec format error）。
+setup_qemu() {
+  if [ ! -x /usr/bin/qemu-arm-static ]; then
+    log "安装 qemu-user-static"
+    $SUDO apt-get update -qq >/dev/null 2>&1 || true
+    $SUDO apt-get install -y -qq qemu-user-static >/dev/null 2>&1 || \
+      die "qemu-user-static 装不上，armhf chroot 无法执行"
+  fi
+  $SUDO cp /usr/bin/qemu-arm-static "$MNT/usr/bin/" || die "拷贝 qemu-arm-static 失败"
+  command -v update-binfmts >/dev/null 2>&1 && $SUDO update-binfmts --enable qemu-arm 2>/dev/null || true
+  log "qemu-arm-static 就位"
+}
+
+# ---------------------------------------------------------------- 镜像
+mk_fs_img() {
+  log "创建 ${ROOTFS_SIZE} 的 ext4 镜像（label=${ROOTFS_LABEL}）"
+  mkdir -p "$(dirname "$ROOTFS_IMG")"
+  truncate -s "$ROOTFS_SIZE" "$ROOTFS_IMG"
+  mkfs.ext4 -F -q -L "$ROOTFS_LABEL" "$ROOTFS_IMG"
+}
+
+mount_fs_img() {
+  MNT="${MNT:-/mnt/rkrootfs}"
+  $SUDO mkdir -p "$MNT"
+  $SUDO mount -o loop "$ROOTFS_IMG" "$MNT" || die "loop 挂载失败"
+
+  # 两种包按后缀解：ubuntu 是 .tar.gz，debian(LXC) 是 .tar.xz
+  case "$BASE_TARBALL" in
+    *.tar.gz) $SUDO tar --numeric-owner -xzf "$CACHE_DIR/$BASE_TARBALL" -C "$MNT" || die "解包失败：$BASE_TARBALL" ;;
+    *.tar.xz) $SUDO tar --numeric-owner -xJf "$CACHE_DIR/$BASE_TARBALL" -C "$MNT" || die "解包失败：$BASE_TARBALL" ;;
+    *)        die "不认识的包类型：$BASE_TARBALL" ;;
+  esac
+  $SUDO chown root:root "$MNT"
+
+  # 之前踩过：resolv.conf 是符号链接时 cp 会写到宿主机去
+  $SUDO rm -f "$MNT/etc/resolv.conf"
+  $SUDO cp /etc/resolv.conf "$MNT/etc/resolv.conf"
+
+  setup_qemu
+  $SUDO mount -t proc  proc  "$MNT/proc"
+  $SUDO mount -t sysfs sysfs "$MNT/sys"
+  $SUDO mount -o bind /dev  "$MNT/dev"
+  $SUDO mount -o bind /dev/pts "$MNT/dev/pts"
+  $SUDO mkdir -p "$MNT/tmp"
+  $SUDO chmod 1777 "$MNT/tmp"
+}
+
+umount_fs_img() {
+  local m
+  for m in dev/pts dev sys proc; do
+    $SUDO umount -lf "$MNT/$m" 2>/dev/null || true
+  done
+  $SUDO umount -lf "$MNT" 2>/dev/null || true
+}
+
+# ---------------------------------------------------------------- 发货前审计
+audit_rootfs() {
+  log "rootfs 发货前审计"
+  local FAIL=0
+  local suspect=(qemu-arm-static build_rootfs.sh rootfs_inner.sh common.sh inner.sh)
+  for s in "${suspect[@]}"; do
+    [ -e "$MNT/$s" ] && { echo "❌ 残留脚本/仿真器：/$s"; FAIL=1; }
+    [ -e "$MNT/root/$s" ] && { echo "❌ 残留脚本/仿真器：/root/$s"; FAIL=1; }
+  done
+  [ -e "$MNT/usr/bin/qemu-arm-static" ] && { echo "❌ 仿真器留在 /usr/bin"; FAIL=1; }
+  # /root 只允许骨架文件
+  local BAD
+  BAD=$($SUDO find "$MNT/root" -mindepth 1 -maxdepth 1 \
+        ! -name '.bashrc' ! -name '.profile' ! -name '.bash_logout' 2>/dev/null)
+  [ -n "$BAD" ] && { echo "❌ /root 非标准："; echo "$BAD"; FAIL=1; }
+  # 关键文件必须在
+  for f in etc/fstab etc/hostname etc/systemd/system/rk3188-modorder.service \
+           usr/local/sbin/zram-swap.sh usr/local/sbin/irq-affinity.sh \
+           usr/local/sbin/cpu-governor.sh etc/sysctl.d/99-lowmem.conf; do
+    [ -e "$MNT/$f" ] || { echo "❌ 缺 /$f"; FAIL=1; }
+  done
+  grep -q '^/dev/mmcblk1p1' "$MNT/etc/fstab" || { echo "❌ fstab 根分区不是 mmcblk1p1"; FAIL=1; }
+  grep -q '^MALLOC_ARENA_MAX=' "$MNT/etc/environment" || { echo "❌ MALLOC_ARENA_MAX 没写进 /etc/environment"; FAIL=1; }
+  [ "$FAIL" = 0 ] || die "审计未通过"
+  log "审计通过（$(du -sh "$MNT" | cut -f1)）"
+}
+
+# =============================================================================
+# 二、chroot 内配置（--inner）
+# 注意：函数体一律不缩进 —— 里面大量 <<'EOF' heredoc 要求终止符与内容都顶格，
+# 缩进会把缩进写进配置文件里。
+# =============================================================================
+inner_main() {
+# 分工：外层只负责下载、挂载、装盘，
+# 系统内的"装什么包、写哪些配置文件"全部集中在这一个脚本里（--inner 在 chroot 里执行）。
+#
+# 本版口径（1GB DDR3 + 4GB eMMC + 四核 A9）：
+#   · 能不常驻的就不常驻（networkd 取代 NetworkManager，mask snapd/自动更新）
+#   · 该占内存的地方换成压缩内存（zram lz4 swap 768M）
+#   · 少写 eMMC、少攒脏页（journald volatile、dirty_ratio 收紧、commit=60）
+#   · 四个核别让中断全压在 CPU0（IRQ 亲和 + performance governor）
+# 每一段都可单独注释掉，不影响其它段。
+#
+# 本地自检（不需要 root、不碰宿主机）：
+#   TARGET_DIR=/tmp/rt DRY_RUN=1 bash build_rootfs.sh --inner
+# 只把配置文件写进 /tmp/rt 并打印会被执行的系统命令。
+# =============================================================================
+set -euo pipefail
+
+R="${TARGET_DIR:-}"                 # chroot 里为空，本地自检时指向一个临时目录
+DRY="${DRY_RUN:-0}"
+E="$R/etc"; U="$R/usr"; S="$R/etc/systemd/system"; SH="$R/usr/local/sbin"
+
+MIRROR="${MIRROR:-http://repo.huaweicloud.com/ubuntu-ports}"
+MIRROR_FALLBACK="${MIRROR_FALLBACK:-http://ports.ubuntu.com/ubuntu-ports}"
+DEBIAN_MIRROR="${DEBIAN_MIRROR:-https://mirrors.aliyun.com/debian}"
+DISTRO="${DISTRO:-ubuntu}"                       # ubuntu | debian
+CODENAME="${CODENAME:-${UBUNTU_CODENAME:-jammy}}" # jammy/noble/bookworm/trixie
+UBUNTU_CODENAME="$CODENAME"                      # 旧名，保留兼容
+HOSTNAME_T="${HOSTNAME_T:-rk3188}"
+TIMEZONE="${TIMEZONE:-Asia/Shanghai}"
+ROOT_PASSWORD="${ROOT_PASSWORD:-root123}"
+INSTALL_MESA="${INSTALL_MESA:-no}"
+INSTALL_SSH="${INSTALL_SSH:-yes}"
+CPU_MAX_MHZ="${CPU_MAX_MHZ:-}"      # 空 = full；非空则把 governor 的封顶对齐到该档
+ZRAM_SIZE="${ZRAM_SIZE:-768M}"
+GOVERNOR="${GOVERNOR:-performance}"
+
+export DEBIAN_FRONTEND=noninteractive
+export LC_ALL=C
+
+run() { if [ "$DRY" = "1" ]; then echo "  [dry] $*"; return 0; fi; "$@"; }
+
+mkdir -p "$E" "$SH" "$S" "$R/etc/systemd/system.conf.d" "$R/etc/systemd/journald.conf.d" \
+         "$R/etc/sysctl.d" "$R/etc/udev/rules.d" "$R/etc/tmpfiles.d" "$R/etc/apt" "$R/tmp"
+
+echo "===== 1. 身份与 fstab ====="
+printf '%s\n' "$HOSTNAME_T" > "$E/hostname"
+cat > "$E/hosts" <<'EOF'
+127.0.0.1       localhost
+127.0.1.1       rk3188
+::1             localhost ip6-localhost ip6-loopback
+EOF
+
+# 根分区固定 mmcblk1p1（本机 eMMC 枚举名，写 mmcblk0p1 会 unknown-block(0,0)）
+# commit=60：默认 5s 一次回写日志，1GB 机器上频繁刷 eMMC 会带来周期性顿感
+# /dev/shm 限 64M：默认 50% RAM（约 480M），被 shm 吃满时 page cache 被挤干
+# /tmp 不挂 tmpfs：装机脚本把安装包全丢 /tmp，64M 秒满报 No space left
+cat > "$E/fstab" <<'EOF'
+/dev/mmcblk1p1  /        ext4   noatime,commit=60,errors=remount-ro  0 1
+proc            /proc    proc   defaults                            0 0
+sysfs           /sys     sysfs  defaults                            0 0
+devtmpfs        /dev     devtmpfs mode=0755,nosuid                  0 0
+tmpfs           /dev/shm tmpfs  defaults,size=64M,nosuid,nodev      0 0
+EOF
+mkdir -p "$R/tmp"; chmod 1777 "$R/tmp" 2>/dev/null || true
+
+echo "===== 2. apt 源与基础包（${DISTRO} ${CODENAME}）====="
+# 先把基础包自带的源清干净：Debian LXC 镜像自带 deb.debian.org，不清会和自定义源
+# 抢同一套索引，装包时还去连境外站；Ubuntu base 一般为空，删了也无副作用。
+mkdir -p "$E/apt/sources.list.d"
+rm -f "$E/apt/sources.list.d/"*.list "$E/apt/sources.list.d/"*.sources 2>/dev/null || true
+
+# debian-security 是独立路径：镜像站的 .../debian 对应 .../debian-security
+sec_url() {
+  case "$1" in
+    */debian) echo "${1%/debian}/debian-security" ;;
+    *)        echo "https://deb.debian.org/debian-security" ;;
+  esac
+}
+
+case "$DISTRO" in
+  debian)
+    SEC="$(sec_url "$DEBIAN_MIRROR")"
+    cat > "$E/apt/sources.list" <<EOF
+deb ${DEBIAN_MIRROR} ${CODENAME} main contrib non-free non-free-firmware
+deb ${DEBIAN_MIRROR} ${CODENAME}-updates main contrib non-free non-free-firmware
+deb ${SEC} ${CODENAME}-security main contrib non-free non-free-firmware
+EOF
+    echo "  Debian 源：$DEBIAN_MIRROR（安全源 $SEC）"
+    ;;
+  *)
+    cat > "$E/apt/sources.list" <<EOF
+deb ${MIRROR} ${CODENAME} main restricted universe multiverse
+deb ${MIRROR} ${CODENAME}-updates main restricted universe multiverse
+deb ${MIRROR} ${CODENAME}-security main restricted universe multiverse
+EOF
+    echo "  Ubuntu 源：$MIRROR"
+    ;;
+esac
+
+# 主源更新失败就换备用源（只有 Ubuntu 有备用源；Debian 直接报错，不静默降级）
+if ! run apt-get update -qq; then
+  if [ "$DISTRO" = "ubuntu" ]; then
+    echo "  ⚠️ 主源更新失败，改官方源重试"
+    cat > "$E/apt/sources.list" <<EOF
+deb ${MIRROR_FALLBACK} ${CODENAME} main restricted universe multiverse
+deb ${MIRROR_FALLBACK} ${CODENAME}-updates main restricted universe multiverse
+deb ${MIRROR_FALLBACK} ${CODENAME}-security main restricted universe multiverse
+EOF
+    run apt-get update -qq || echo "  ⚠️ 官方源更新也失败（离线构建）"
+  else
+    echo "  ⚠️ Debian 源更新失败：检查 debian_mirror 是否可访问（$DEBIAN_MIRROR）"
+    run apt-get update -qq || echo "  ⚠️ 再试一次仍失败（离线构建）"
+  fi
+fi
+
+# 包清单：只留"没有它就不完整"的
+#   kmod       缺了就没有 /sbin/modprobe，kmod-static-nodes 报 EXEC 失败，depmod 也跑不了
+#   ethtool/net-tools  面板类程序读速率/双工走它们，Ubuntu Base 不带
+#   alsa-utils  aplay/amixer，音频验收要用
+#   i2c-tools gpiod  i2cget/i2cset、gpioset 现场调试要用
+# 刻意不装：NetworkManager / ifupdown（走 systemd-networkd，省 ~20MB RSS 与一堆常驻进程）
+#           rsyslog（与 journald 重复，还双写一份到 eMMC）
+#           bash-completion（无人值守设备用不上）
+PKGS="systemd systemd-sysv dbus udev kmod python3 procps util-linux \
+      e2fsprogs ca-certificates openssh-server sudo \
+      iproute2 iputils-ping ethtool net-tools wget curl vim-tiny less \
+      locales tzdata usbutils alsa-utils i2c-tools gpiod systemd-resolved"
+# 基础包必须装上：缺 systemd 就是废镜像，所以失败要重试一次再报错退出，
+# 不能一路"警告"下去最后出一个装不进包的空壳。
+if ! run apt-get install -y -qq --no-install-recommends $PKGS; then
+  echo "  ⚠️ 基础包没装全，刷新索引再试一次（${DISTRO} ${CODENAME}）"
+  run apt-get update -qq || true
+  run apt-get install -y -qq --no-install-recommends $PKGS || {
+    echo "❌ 基础包装不上：${DISTRO} 的源无法提供 systemd 等必需包（查 *_mirror 与网络）"
+    exit 1
+  }
+fi
+
+echo "===== 3. Mali-400 用户态（INSTALL_MESA=${INSTALL_MESA}）====="
+# 内核 lima 只给 /dev/dri/renderD128，真正画图要靠 Mesa 的 lima_dri.so，
+# armhf 的 libgl1-mesa-dri 里已经带着（与 armada-drm_dri 同一硬链接）。
+case "$INSTALL_MESA" in
+  yes|YES|true|TRUE|1)
+    # 逐个装：apt-get 一次传多个包名时，只要有一个包里没有（kmscube 在部分
+    # 快照/发行版组合里就没有），整条命令会回滚成"一个都没装"，逐个装才不会连坐。
+    for p in libgl1-mesa-dri libegl1 libegl-mesa0 libgles2 libgbm1 mesa-utils; do
+      run apt-get install -y -qq --no-install-recommends "$p" || echo "  ⚠️ $p 没装上"
+    done
+    # kmscube 是"lima 真能出图"的唯一现场判据，必须烘进镜像（板上 apt 会卡）
+    run apt-get install -y -qq --no-install-recommends kmscube || \
+      echo "  ⚠️ kmscube 没装进去（源里没有这个包）"
+    ;;
+  *) echo "  → 跳过（mali400 开关关）" ;;
+esac
+
+echo "===== 3b. Debian 精简（对齐 Ubuntu Base 的精简程度）====="
+# Ubuntu Base 是官方裁过的：没有 ifupdown（自带 netplan 也不装）、没有 cron、
+# 没有 rsyslog、没有 man-db。Debian 的 LXC 基础包是"完整发行版"裁出来的，
+# 这些常驻件全在，开机就要吃内存和 IO，还会跟 networkd 抢网卡配置。
+# 这里按发行版把多出来的卸掉 —— 目标不是"更狠"，而是让 Debian 的起步状态
+# 跟 v8 那版 Ubuntu 一样干净，后面 5~19 段的全套调优才对得上同样的基线。
+if [ "$DISTRO" = "debian" ]; then
+  for p in ifupdown cron rsyslog logrotate man-db manpages apt-listchanges; do
+    if [ "$DRY" = "1" ]; then
+      echo "  [dry] 若已安装则 apt-get purge $p"
+      continue
+    fi
+    # 只有真的装了才卸：dpkg-query 报 installed 才动手，避免 apt 报"没有这个包"
+    if dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q "install ok installed"; then
+      run apt-get purge -y -qq "$p" || echo "  ⚠️ $p 卸不掉，保留"
+    fi
+  done
+  # 卸包留下的孤儿依赖连配置一起清（--purge），省几十 MB
+  run apt-get autoremove -y -qq --purge || true
+  echo "  Debian 精简完成"
+else
+  echo "  → Ubuntu Base 本就不带这些，跳过"
+fi
+
+echo "===== 4. 串口与登录 ====="
+# 注意：干跑时不能写成 `printf ... | run chpasswd`。dry 的 run 只回显、不读 stdin，
+# printf 一写就 EPIPE（SIGPIPE 141），加上 set -o pipefail 会把整个干跑打断。
+if [ "$DRY" = "1" ]; then
+  echo "  [dry] chpasswd（root 密码 ${ROOT_PASSWORD}）"
+else
+  printf 'root:%s\n' "$ROOT_PASSWORD" | chpasswd
+fi
+# 物理 TTL 接 UART2（0x20064000），主线叫 ttyS2
+run systemctl enable serial-getty@ttyS2.service
+run systemctl enable getty@tty1.service
+ln -sf /usr/share/zoneinfo/"$TIMEZONE" "$E/localtime" 2>/dev/null || true
+
+echo "===== 5. 网络（systemd-networkd + DHCP）====="
+mkdir -p "$R/etc/systemd/network" "$R/etc/systemd/resolved.conf.d"
+cat > "$R/etc/systemd/network/20-wired.network" <<'EOF'
+[Match]
+Name=eth0
+
+[Network]
+DHCP=yes
+EOF
+cat > "$R/etc/systemd/resolved.conf.d/20-small.conf" <<'EOF'
+[Resolve]
+# 1GB 机器不做本地缓存池，省几 MB；DNS 交给上游
+Cache=no
+EOF
+run systemctl enable systemd-networkd.service
+# Debian 的 LXC 基础包里常带 ifupdown（networking.service）。两套网管同时上会各自
+# 配一遍 eth0，DHCP 抢地址还会互相打断。有就关掉，没有就算了。
+if [ -e "$R/lib/systemd/system/networking.service" ] || \
+   [ -e "$R/usr/lib/systemd/system/networking.service" ]; then
+  echo "  → 关掉 ifupdown 的 networking.service（改用 networkd）"
+  run systemctl disable networking.service >/dev/null 2>&1 || true
+  run systemctl mask    networking.service >/dev/null 2>&1 || true
+fi
+# resolved 是独立包：Debian 某些最小 rootfs 里不装它，缺了 enable 会报失败把构建打断，
+# 所以先看单元文件在不在，再决定启用不启用。
+if [ -e "$R/lib/systemd/system/systemd-resolved.service" ] || \
+   [ -e "$R/usr/lib/systemd/system/systemd-resolved.service" ]; then
+  run systemctl enable systemd-resolved.service
+else
+  echo "  ⚠️ 没有 systemd-resolved，DNS 只走 networkd（不影响开机与 SSH）"
+  rm -f "$R/etc/systemd/resolved.conf.d/20-small.conf"
+fi
+
+echo "===== 6. 看门狗 ====="
+# dw_wdt 在 DTS 打开；systemd 每半周期喂狗，30s 没喂就整机复位。
+# udev 补一个 /dev/watchdog 链接：内核给的是 watchdog0，systemd 只认 watchdog。
+cat > "$R/etc/udev/rules.d/99-watchdog.rules" <<'EOF'
+KERNEL=="watchdog0", SYMLINK+="watchdog"
+EOF
+cat > "$R/etc/systemd/system.conf.d/50-watchdog.conf" <<'EOF'
+[Manager]
+RuntimeWatchdogUSec=30s
+RebootWatchdogUSec=5min
+EOF
+
+echo "===== 7. 性能：CPU governor（${GOVERNOR}）====="
+# 第五个编译开关：performance=性能版，powersave=省电版，ondemand=折中。
+# 三种 governor 在 .config 里都是 =y，换策略只要改 /etc/cpu-governor.conf
+# 再 systemctl restart cpu-governor，连 boot.img 都不用重刷。
+cat > "$E/cpu-governor.conf" <<CONF
+# 目标策略：performance / ondemand / powersave
+# 改这一行再 systemctl restart cpu-governor 就切了，不用重刷内核
+GOV=${GOVERNOR}
+# 频率上限（空 = 不写 scaling_max_freq，交给 DTS 里删 OPP 决定）
+CAP_MHZ=${CPU_MAX_MHZ}
+CONF
+cat > "$SH/cpu-governor.sh" <<'GOVSH'
+#!/bin/sh
+# 由 build_rootfs.sh --inner 生成；策略与封顶读 /etc/cpu-governor.conf
+GOV=performance
+CAP_MHZ=
+[ -f /etc/cpu-governor.conf ] && . /etc/cpu-governor.conf
+[ -n "${GOVERNOR:-}" ] && GOV="$GOVERNOR"      # 兼容写 GOVERNOR= 的写法
+set +e
+
+# cpufreq-dt 是内建驱动，正常 initcall 阶段就 probe 完；留 10s 退避窗口
+i=0
+while [ $i -lt 40 ]; do
+    [ -r /sys/devices/system/cpu/cpu0/cpufreq/scaling_available_governors ] && break
+    i=$((i+1)); sleep 0.25
+done
+
+# governor 若配成 =m，列表里看不到它，先 modprobe 再看
+modprobe "cpufreq_${GOV}" 2>/dev/null
+AVAIL=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_available_governors 2>/dev/null)
+[ -n "$AVAIL" ] || AVAIL=$(cat /sys/devices/system/cpu/cpu*/cpufreq/scaling_available_governors 2>/dev/null | head -1)
+
+# 目标不可用时按 performance -> ondemand 退；三个都没有就别瞎写，报一声退出
+OK=0
+for g in $GOV performance ondemand; do
+    case " $AVAIL " in
+        *" $g "*)
+            [ "$g" != "$GOV" ] && echo "cpu-governor: $GOV 不可用(可用: $AVAIL)，退回 $g" > /dev/kmsg
+            GOV="$g"; OK=1; break ;;
+    esac
+done
+if [ "$OK" = 0 ]; then
+    echo "cpu-governor: 没有可用 governor(可用: ${AVAIL:-空})，保持内核默认" > /dev/kmsg
+    exit 0
+fi
+
+for f in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
+    [ -w "$f" ] || continue
+    echo "$GOV" > "$f" 2>/dev/null
+done
+
+if [ -n "$CAP_MHZ" ]; then
+    for f in /sys/devices/system/cpu/cpu*/cpufreq/scaling_max_freq; do
+        echo $((CAP_MHZ * 1000)) > "$f" 2>/dev/null
+    done
+fi
+
+echo "cpu-governor: gov=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null) avail=${AVAIL:-?} cur=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq 2>/dev/null)" > /dev/kmsg
+exit 0
+GOVSH
+chmod 755 "$SH/cpu-governor.sh"
+cat > "$S/cpu-governor.service" <<'EOF'
+[Unit]
+Description=Set cpufreq governor
+After=local-fs.target
+DefaultDependencies=yes
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/cpu-governor.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+run systemctl enable cpu-governor.service
+
+echo "===== 8. 性能：IO 调度与预读 ====="
+# eMMC 是唯一持久存储，多队列排序在单卡无并发时只有开销：调度改 none。
+# 预读 512KB：小文件读不至于过度预取，顺序读也够。
+cat > "$R/etc/udev/rules.d/99-io-sched.rules" <<'EOF'
+ACTION=="add|change", KERNEL=="mmcblk*", ATTR{queue/scheduler}="none", ATTR{queue/read_ahead_kb}="512"
+EOF
+
+echo "===== 9. 性能：中断亲和 ====="
+# 四个核共用一条 GIC，内核默认把所有 SPI 都投 CPU0：网口/eMMC/USB 的中断
+# 连同 softirq 全挤在一个核上。按 /proc/interrupts 里的设备名反查编号（每次
+# 启动编号会变，不能写死），摊到 CPU1/2/3；任何一步失败直接放过。
+cat > "$SH/irq-affinity.sh" <<'EOF'
+#!/bin/sh
+set +e
+assign() {
+    pat="$1"; mask="$2"
+    for irq in $(awk -v p="$pat" '/^ *[0-9]+:/ { if ($0 ~ p) { gsub(":","",$1); print $1 } }' /proc/interrupts); do
+        [ -r "/proc/irq/$irq/smp_affinity" ] || continue
+        echo "$mask" > "/proc/irq/$irq/smp_affinity" 2>/dev/null
+    done
+}
+assign "dw-mci" 4     # eMMC  -> CPU2（中断名是 dw-mci，不含 mmc）
+assign "eth"    2     # 网口  -> CPU1
+assign "dwc2"   8     # USB   -> CPU3
+exit 0
+EOF
+chmod 755 "$SH/irq-affinity.sh"
+cat > "$S/irq-affinity.service" <<'EOF'
+[Unit]
+Description=Spread mmc/eth/usb IRQs across cores
+After=multi-user.target
+ConditionPathExists=/proc/interrupts
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/irq-affinity.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+run systemctl enable irq-affinity.service
+
+echo "===== 10. 内存：内核参数 ====="
+# dirty_ratio 默认 20%（1GB 上 200MB）：一口气攒 200MB 脏页再刷，eMMC 只有
+# 几十 MB/s，攒越多刷的时候顿得越久。收紧到 10%/5%，写盘平滑。
+# vfs_cache_pressure=50：dentry/inode 留久一点，反复扫目录少读元数据。
+# swappiness=100：有 zram 时优先把冷页压进内存，而不是丢给 eMMC。
+cat > "$E/sysctl.d/99-lowmem.conf" <<'EOF'
+vm.dirty_background_ratio = 5
+vm.dirty_ratio = 10
+vm.vfs_cache_pressure = 50
+vm.swappiness = 100
+EOF
+
+echo "===== 11. 内存：zram 交换 ====="
+# 1GB DDR3 跑服务时，回收会把活跃页反复换进换出 eMMC，那就是"卡"的体感。
+# zram 用压缩内存当 swap：768M 在 lz4 下通常能装 1.8~2G 数据。
+# 代价是压缩占 CPU，四核 performance 有余量，拿一点换"不卡"划算。
+# 不要就 `touch /etc/zram.disabled` 后重启。
+cat > "$SH/zram-swap.sh" <<EOF
+#!/bin/sh
+SIZE="${ZRAM_SIZE}"
+[ -f /etc/zram.conf ] && . /etc/zram.conf
+case "\$1" in
+  start)
+    modprobe zram num_devices=1 2>/dev/null || exit 0
+    [ -e /dev/zram0 ] || exit 0
+    echo lz4 > /sys/block/zram0/comp_algorithm 2>/dev/null || true
+    echo "\$SIZE" > /sys/block/zram0/disksize 2>/dev/null || exit 0
+    mkswap /dev/zram0 >/dev/null 2>&1 || exit 0
+    swapon -p 100 /dev/zram0 2>/dev/null || exit 0
+    ;;
+  stop)
+    swapoff /dev/zram0 2>/dev/null || true
+    echo 1 > /sys/block/zram0/reset 2>/dev/null || true
+    ;;
+esac
+EOF
+chmod 755 "$SH/zram-swap.sh"
+cat > "$S/zram-swap.service" <<'EOF'
+[Unit]
+Description=zram compressed swap
+After=local-fs.target
+ConditionPathExists=!/etc/zram.disabled
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/zram-swap.sh start
+ExecStop=/usr/local/sbin/zram-swap.sh stop
+
+[Install]
+WantedBy=multi-user.target
+EOF
+run systemctl enable zram-swap.service
+
+echo "===== 12. 内存：用户态每线程池收敛 ====="
+# glibc 默认按 CPU×8 开 arena，每个可涨到几十 MB；Samba/Python 这类多线程
+# 服务在 1GB 上会因此多占上百 MB。钉成 2 个，代价只是锁竞争略增。
+cat > "$R/etc/systemd/system.conf.d/10-malloc-arena.conf" <<'EOF'
+[Manager]
+DefaultEnvironment="MALLOC_ARENA_MAX=2"
+EOF
+grep -q '^MALLOC_ARENA_MAX=' "$E/environment" 2>/dev/null || echo 'MALLOC_ARENA_MAX=2' >> "$E/environment"
+
+echo "===== 13. 内存：透明大页改 madvise ====="
+# THP=always 在 1GB 机器上会在长跑服务里攒出 kcompactd 抖动；madvise 只让
+# 明确申请的进程用，系统整体更稳。用 tmpfiles 在开机时写入，无需额外服务。
+cat > "$R/etc/tmpfiles.d/10-thp.conf" <<'EOF'
+w /sys/kernel/mm/transparent_hugepage/enabled - - - - madvise
+EOF
+
+echo "===== 14. 日志与磁盘占用 ====="
+# eMMC 4G：日志默认 SystemMaxUse=10% 盘（约 300MB）+ 落盘 journal 很浪费，
+# 而且断电一次就留一份坏 journal，下次启动要花时间收拾。改成只放内存。
+mkdir -p "$R/var/lib"
+cat > "$R/etc/systemd/journald.conf.d/10-volatile.conf" <<'EOF'
+[Journal]
+Storage=volatile
+SystemMaxUse=16M
+SystemMaxFileSize=4M
+RuntimeMaxUse=8M
+EOF
+rm -rf "$R/var/log/journal"
+# /tmp 落在 eMMC 上，3 天没动的残留清掉（装软件撞过空间）
+cat > "$R/etc/tmpfiles.d/tmp-clean.conf" <<'EOF'
+d /tmp 1777 root root 3d
+EOF
+
+echo "===== 15. 关掉开机抢 IO 的后台常驻 ====="
+# snapd / 自动更新 / motd 拉取在 1GB 上纯属噪音，开机后抢 IO 与 CPU。
+# 要恢复：systemctl unmask <名字>。
+for u in snapd.service snapd.socket snapd.seeded.service \
+         apt-daily.service apt-daily.timer apt-daily-upgrade.service apt-daily-upgrade.timer \
+         unattended-upgrades.service motd-news.service motd-news.timer \
+         e2scrub_all.timer e2scrub_reap.service; do
+  run systemctl mask "$u" >/dev/null 2>&1 || true
+done
+run systemctl disable systemd-timesyncd.service 2>/dev/null || true
+
+echo "===== 16. 手动扩盘脚本（不进启动路径）====="
+# 2G 镜像刷进 4G eMMC 后，根分区还有余量；要扩就手动跑一次。
+# 不写 fstab x-systemd.growfs：那会把"扩盘 + 并发写 eMMC"塞进 boot。
+cat > "$SH/grow-rootfs.sh" <<'EOF'
+#!/bin/sh
+set -e
+grow() {
+  if [ -x /usr/lib/systemd/systemd-growfs ]; then
+    /usr/lib/systemd/systemd-growfs /
+  elif command -v resize2fs >/dev/null 2>&1; then
+    resize2fs "$(findmnt -no SOURCE /)"
+  else
+    echo "没有 systemd-growfs / resize2fs" >&2; return 1
+  fi
+}
+df -h / | tail -1
+grow
+df -h / | tail -1
+EOF
+chmod +x "$SH/grow-rootfs.sh"
+ln -sf /usr/local/sbin/grow-rootfs.sh "$R/usr/bin/grow-rootfs" 2>/dev/null || \
+  { mkdir -p "$R/usr/bin"; ln -sf /usr/local/sbin/grow-rootfs.sh "$R/usr/bin/grow-rootfs"; }
+
+echo "===== 17. 按原厂顺序补装模块 ====="
+# 原厂 TTL（见 docs/技术参考.md 第一节）：rk808 0.71s → hym8563 2.79s → es8316 2.88s
+# → mali 4.89s → ipp 4.97s → vpu 5.73s。本树多数是 =y（跟着 initcall 走），
+# 这里只把"万一配成 =m"的按同序补上，缺一个不影响启动。
+cat > "$SH/rk3188-modorder.sh" <<'EOF'
+#!/bin/sh
+for m in rk808 rtc-hym8563 snd-soc-es8316 lima hantro-vpu dwmac-rk; do
+    modprobe "$m" 2>/dev/null && echo "rk3188-modorder: loaded $m" > /dev/kmsg
+done
+exit 0
+EOF
+chmod +x "$SH/rk3188-modorder.sh"
+cat > "$S/rk3188-modorder.service" <<'EOF'
+[Unit]
+Description=按原厂顺序补装可选模块
+After=local-fs.target
+Before=multi-user.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/rk3188-modorder.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+run systemctl enable rk3188-modorder.service
+
+echo "===== 18. SSH（INSTALL_SSH=${INSTALL_SSH}）====="
+case "$INSTALL_SSH" in
+  yes|YES|true|TRUE|1)
+    if run apt-get install -y -qq --no-install-recommends openssh-server; then
+      sed -i 's/^#*PermitRootLogin.*/PermitRootLogin yes/' "$E/ssh/sshd_config" 2>/dev/null || true
+      sed -i 's/^#*PasswordAuthentication.*/PasswordAuthentication yes/' "$E/ssh/sshd_config" 2>/dev/null || true
+      run systemctl enable ssh.service
+    else
+      echo "  ⚠️ ssh 装不上（无网构建时可忽略，串口仍可用）"
+    fi
+    ;;
+  *) echo "  → 跳过" ;;
+esac
+
+echo "===== 19. 收尾 ====="
+run apt-get clean || true
+rm -rf "$R/var/lib/apt/lists"/* 2>/dev/null || true
+rm -f "$R/tmp/build_rootfs.sh" 2>/dev/null || true
+echo "===== chroot 内配置完成 ====="
+}
+
+# =============================================================================
+# 三、外层主流程
+# =============================================================================
+main() {
 KERNEL_DIR="${KERNEL_DIR:-}"
 ARCH="${ARCH:-arm}"
 RUN_ID="${RUN_ID:-local}"
 KERNEL_VER="${KERNEL_VER:-unknown}"
 GOVERNOR="${GOVERNOR:-performance}"
 HANTRO_MOD="${HANTRO_MOD:-no}"
+ETH_MAC="${ETH_MAC:-}"
 
+SELF="$PWD/$(basename "$0")"
 log "开始构建 rootfs.img"
-log "hostname=${TARGET_HOSTNAME} ubuntu=${UBUNTU_VERSION}/${UBUNTU_ARCH} mesa=${INSTALL_MESA} cpu_max=${CPU_MAX_MHZ:-full} governor=${GOVERNOR}"
+log "distro=${DISTRO} ${DISTRO_VER:-$CODENAME} codename=$CODENAME arch=${UBUNTU_ARCH}"
+log "hostname=${TARGET_HOSTNAME} rootfs=${ROOTFS_SIZE} mesa=${INSTALL_MESA} cpu_max=${CPU_MAX_MHZ:-full} governor=${GOVERNOR}"
 
 fetch_base
 mk_fs_img
@@ -36,15 +853,18 @@ trap 'umount_fs_img' EXIT INT TERM
 $SUDO chroot "$MNT" /bin/true || die "armhf chroot 起不来（qemu-arm / binfmt 未生效）"
 log "armhf chroot 可执行"
 
-# ---- chroot 内配置 ----
-$SUDO cp rootfs/rootfs_inner.sh "$MNT/tmp/rootfs_inner.sh"
-$SUDO chmod +x "$MNT/tmp/rootfs_inner.sh"
+# ---- chroot 内配置：把本脚本自己拷进去，用 --inner 再跑一遍 ----
+$SUDO cp "$SELF" "$MNT/tmp/build_rootfs.sh"
+$SUDO chmod +x "$MNT/tmp/build_rootfs.sh"
+# 每个变量都显式传：--inner 靠它决定配哪套源、写哪个密码
 $SUDO chroot "$MNT" /usr/bin/env \
-    MIRROR="$MIRROR" MIRROR_FALLBACK="$MIRROR_FALLBACK" UBUNTU_CODENAME="$UBUNTU_CODENAME" \
+    DISTRO="$DISTRO" CODENAME="$CODENAME" UBUNTU_CODENAME="$UBUNTU_CODENAME" \
+    DEBIAN_SUITE="$DEBIAN_SUITE" DEBIAN_MIRROR="$DEBIAN_MIRROR" \
+    MIRROR="$MIRROR" MIRROR_FALLBACK="$MIRROR_FALLBACK" \
     HOSTNAME_T="$TARGET_HOSTNAME" TIMEZONE="$TIMEZONE" ROOT_PASSWORD="$ROOT_PASSWORD" \
     INSTALL_MESA="$INSTALL_MESA" INSTALL_SSH="$INSTALL_SSH" CPU_MAX_MHZ="$CPU_MAX_MHZ" \
     GOVERNOR="$GOVERNOR" \
-    /bin/bash /tmp/rootfs_inner.sh
+    /bin/bash /tmp/build_rootfs.sh --inner
 
 # ---- 内核模块（必须在 chroot 退出后、卸载之前）----
 if [ -n "$KERNEL_DIR" ] && [ -d "$KERNEL_DIR" ]; then
@@ -62,13 +882,23 @@ else
 fi
 
 # ---- 构建戳：刷完 cat /etc/rk3188-build 就知道是哪一次构建 ----
-printf 'build: run=%s kernel=%s mesa=%s cpu_max=%s governor=%s arch=%s\n' \
-  "$RUN_ID" "$KERNEL_VER" "$INSTALL_MESA" "${CPU_MAX_MHZ:-full}" "$GOVERNOR" "$ARCH" \
+printf 'build: run=%s distro=%s-%s kernel=%s rootfs=%s mac=%s mesa=%s cpu_max=%s governor=%s arch=%s\n' \
+  "$RUN_ID" "$DISTRO" "${DISTRO_VER:-$CODENAME}" "$KERNEL_VER" "$ROOTFS_SIZE" "${ETH_MAC:-DTS}" \
+  "$INSTALL_MESA" "${CPU_MAX_MHZ:-full}" "$GOVERNOR" "$ARCH" \
   | $SUDO tee "$MNT/etc/rk3188-build" >/dev/null
 $SUDO chmod 644 "$MNT/etc/rk3188-build"
 
-# 仿真器不能留在镜像里
-$SUDO rm -f "$MNT/usr/bin/qemu-arm-static"
+# ---- 容量检查：默认 1G，装完必须留出余量，否则刷进去开机就 no space left ----
+USED=$($SUDO df -P "$MNT" | awk 'NR==2 {gsub("%","",$5); print $5}')
+log "rootfs 占用 ${USED}%（镜像大小 ${ROOTFS_SIZE}）"
+if [ "$USED" -ge 95 ]; then
+  die "rootfs 占用 ${USED}%，快撑爆了：把 rootfs_size 调大（当前 ${ROOTFS_SIZE}）"
+elif [ "$USED" -ge 85 ]; then
+  log "⚠️ 占用 ${USED}%，建议把 rootfs_size 调到 2G 留余量"
+fi
+
+# 仿真器与脚本副本不能留在镜像里
+$SUDO rm -f "$MNT/usr/bin/qemu-arm-static" "$MNT/tmp/build_rootfs.sh"
 
 audit_rootfs
 $SUDO sync
@@ -79,3 +909,10 @@ log "e2fsck 只读校验"
 $SUDO e2fsck -fn "$ROOTFS_IMG" | tail -3 || true
 ls -l "$ROOTFS_IMG"
 log "rootfs.img 完成"
+}
+
+case "${1:-}" in
+  --inner) inner_main ;;
+  "")      main ;;
+  *)       echo "用法：$0 [--inner]" >&2; exit 2 ;;
+esac

@@ -4,7 +4,8 @@
 HDMI（MS7210 做 RGB→TMDS）/ 模拟音频（ES8316）/ 三个按键（burn、reset、power）/
 RK808-B 电源管理 / FE2.1 USB Hub。无 WiFi 芯片。
 
-产物只有两件：`boot.img`（纯内核 + dtb，无 ramdisk）和 `rootfs.img`（Ubuntu Base 22.04 armhf，2GB ext4）。
+产物是一个 zip：`boot.img`（纯内核 + dtb，无 ramdisk）、`rootfs.img`（Ubuntu 或 Debian armhf，默认 1G ext4）、
+板级 `rk3188-adesk-std-200h-s.dtb`（单独一份，便于核对/替换），外加 `parameter.txt` 与 `构建说明.txt`。
 用 `parameter.txt` 交给 loader，按分区刷入即可。
 
 ## 目录
@@ -13,32 +14,72 @@ RK808-B 电源管理 / FE2.1 USB Hub。无 WiFi 芯片。
 .github/workflows/build.yml   在线编译：内核 → boot.img → rootfs.img → zip
 kernel/configs/3188_defconfig 来自 Armbian 21.05 rk3188 镜像的 config-5.10.27-rk3188（原样）
 kernel/dts/rk3188-adesk-std-200h-s.dts   板级设备树（按原厂加载顺序组织）
-kernel/patches/               板级驱动补丁
-  0001-board-platform.patch    RTL8201F PHY / ARC EMAC / RK8xx MFD / 电源键 / dwc2
-  0002-audio-es8316-i2s.patch  ES8316 + Rockchip I2S
-  0003-hdmi-ms7210.patch       MS7210 RGB→HDMI 发送器驱动
-  0004-hdmi-tx-stability.patch MS7210 CTS 判稳 + 四轮重试（hdmi_stable 开关控制）
-build_rootfs.sh                rootfs.img 构建入口（建镜像 → 挂载 → chroot → 装模块 → 审计）
-rootfs/common.sh              公用层：下载校验、qemu-arm 仿真、挂载、发货前审计
-rootfs/rootfs_inner.sh        chroot 内的全部配置：基础包、串口/网络、看门狗，
-                              以及性能与内存调优（governor/IO 调度/IRQ 亲和/zram/日志）
+kernel/patches/               板级驱动补丁（两个文件）
+  0001-rk3188-board.patch      RTL8201F PHY / ARC EMAC / RK8xx MFD / 电源键 / dwc2
+                               / ES8316 + Rockchip I2S / MS7210 RGB→HDMI（必打）
+  0002-hdmi-tx-stability.patch MS7210 CTS 判稳 + 四轮重试（hdmi_stable 开关控制）
+build_rootfs.sh               rootfs.img 一条龙（单文件三段：公用层 / --inner chroot 配置 / 外层流程）
 flash/parameter.txt           主刷参数（root=/dev/mmcblk1p1）
 flash/parameter-shell.txt     救援参数（init=/bin/sh，系统起不来时用）
-docs/原厂加载顺序.md          原厂 TTL 跑马的驱动顺序 → 本树节点/驱动的对照表
-docs/性能与内存优化.md        每一项调优的取值、理由、怎么撤
+docs/技术参考.md              原厂驱动加载顺序对照 + 性能与内存每一项的取值、理由、怎么撤
 ```
 
-## 五个用户自选项（编译前在 Actions 页面勾选）
+## 发行版与版本（都能在页面上改）
+
+| 输入 | 默认 | 说明 |
+|---|---|---|
+| `distros` | `both` | `both` = Ubuntu 与 Debian 各起一个 job **并行**出包；也可只出其中一个 |
+| `ubuntu_version` | `22.04.5` | `22.04.5` / `24.04.5` 精确点版本；只写 `22.04` 则取该系列最新点版本 |
+| `debian_suite` | `bookworm` | `bookworm`(12) / `trixie`(13) |
+| `debian_snapshot` | 空 | 留空走**固定快照表**（bookworm=`20261217_05:34`、trixie=`20261217_05:41`），同一份代码任何时候出包都是同一个 rootfs；`latest` 才是取最新（不可复现） |
+| `kernel_ver` | `6.12.117` | kernel.org 正式版号，`6.12.117` / `6.6.30` 都行；下载目录按主版本推（`v6.x`） |
+| `ubuntu_mirror` | 华为云 `ubuntu-ports` | Ubuntu armhf 必须用 `*-ports` 类源；失败自动退回 `ubuntu_mirror_fallback`（官方源） |
+| `debian_mirror` | 阿里云 `debian` | `debian-security` 由它自动派生（`.../debian` → `.../debian-security`） |
+
+两处容易踩的：
+
+* **Debian 走 LXC 预构建 rootfs**（`images.linuxcontainers.org`）。它不像 Ubuntu 有官方最小 armhf base 包，
+  `debootstrap` 在境外 runner 上又慢又易断。LXC 目录名本身就是快照号，所以"钉死版本"就是钉死这个目录名；
+  下载完用同目录 `SHA256SUMS` 校验，再用 `xz -t` 验一遍压缩包完整性。
+* **Debian 的"瘦"跟 Ubuntu Base 对齐**：Ubuntu Base 天生不带 `ifupdown / cron / rsyslog / logrotate /
+  man-db`，而 Debian 的 LXC 包是完整发行版裁出来的，这些都还在。构建时按发行版判断，Debian 会在装包后
+  把这几个卸掉（`dpkg-query` 确认装了才动），再 `apt-get autoremove --purge` 清孤儿依赖；Ubuntu 侧打印
+  "本就不带，跳过"。这样 5~19 段那套调优（networkd 接管网卡、journald 只放内存、zram、IRQ 亲和…）
+  在两个发行版上跑的是同一个基线。
+* **Ubuntu 不猜文件名**：先拉 `SHA256SUMS`，按里面真实存在的文件名选包，再用同一份文件里的哈希校验。
+  只写 `22.04` 这种系列号时取该系列最大点版本；版本号写错（如 `22.04.9`）当场报"源里没有这个包"，不会静默退化成旧包。
+
+## 身份与容量（也在页面上改）
+
+| 输入 | 默认 | 说明 |
+|---|---|---|
+| `root_password` | `root123` | root 密码，串口与 SSH 直登用。4~32 位，不能含冒号（`chpasswd` 按 `user:pass` 切）与空格 |
+| `mac_addr` | `02:ad:3e:31:88:01` | eth0 的 MAC，写进板级 DTS 的 `local-mac-address`。驱动 probe 时经 `of_get_mac_address` 读到，不改驱动、不加 udev 规则 |
+| `rootfs_size` | `1G` | `rootfs.img` 大小，`1G` / `2G` / `1536M` 都行，下限 512M、上限 8G |
+
+> 提醒：包内 `构建说明.txt`（以及 Releases 的说明正文）会写明 root 密码，方便刷完直接登。
+> 仓库是公开的话，自定义密码等于公开——只是想换个好记的可以，别拿真口令。构建日志里只打位数，不打明文。
+
+MAC 会被两层校验拦住：workflow 里先查格式；写 DTS 时那段 python 再查全零/广播/组播
+（首字节 bit0=1 直接拒绝），并把首字节 bit1=0（非本地管理地址）的 MAC 打成警告——
+这类地址可能撞真实厂商 OUI，同网段多台建议都用 `02:` 开头。写完还会在反编译的 dtb 里
+断言 `local-mac-address = [02 ad 3e 31 88 01];` 真的落地了。
+
+`rootfs.img` 装完会打印占用率：到 85% 提示调大，到 95% 直接失败并让你改 `rootfs_size`
+（宁可构建失败，也别刷进去一个写满的根分区）。默认 1G 对「Ubuntu base + mesa + 全套工具」
+是够的，实测口径见 `构建说明.txt` 里的 `rootfs` 一行。
+
+## 五个编译开关（编译前在 Actions 页面勾选）
 
 | 开关 | 默认 | 作用 | 实现方式 |
 |---|---|---|---|
 | `mali400` | 开 | Mali-400 GPU（lima） | `CONFIG_DRM_LIMA` + DTS `&gpu` |
 | `hantro` | 开 | H.264 硬解（vpu） | `CONFIG_VIDEO_HANTRO=m` + `_ROCKCHIP=y`，模块 `hantro-vpu.ko` 烘进 rootfs 并开机加载 |
-| `hdmi_stable` | 开 | ms7210 显示稳定性（CTS 判稳 + 四轮重试） | 是否打 `0004` 补丁 |
+| `hdmi_stable` | 开 | ms7210 显示稳定性（CTS 判稳 + 四轮重试） | 是否打 `0002-hdmi-tx-stability.patch` |
 | `cpu_max_mhz` | `full` | CPU 最高档：full / 1608 / 1416 / 1200 / 1008 | 板级 DTS 里 `/delete-node/` 删 OPP 高档 |
 | `cpu_governor` | `performance` | 调频策略：performance（性能版）/ ondemand（折中）/ powersave（省电版） | rootfs 写 `/etc/cpu-governor.conf` + `cpu-governor.service` |
 
-性能版与省电版用的**是同一份内核**：三个 governor 在 `.config` 里都是 `=y`，产物差别只在 rootfs 里的一个配置文件和包名（`rk3188-linux-<档位>-<策略>.zip`）。板上想临时换策略：
+性能版与省电版用的**是同一份内核**：三个 governor 在 `.config` 里都是 `=y`，产物差别只在 rootfs 里的一个配置文件和包名（`rk3188-linux-<发行版>-<版本>-<档位>-<策略>.zip`）。板上想临时换策略：
 
 ```sh
 sed -i 's/^GOV=.*/GOV=powersave/' /etc/cpu-governor.conf && systemctl restart cpu-governor
@@ -55,35 +96,46 @@ cpufreq-dt 就不会选它，`vdd_arm` 也不会走到对应电压，重启后�
    旧教程里那个 `CONFIG_OF_PARTITION`，写它会当场判失败）。
    教程那版 `config-5.10.27-rk3188` 里只有老符号 `BLK_CMDLINE_PARSER=y`，
    6.12 改名了，`olddefconfig` 不会迁移；漏了就解析不到 `blkdevparts` 的分区表。
-3. **硬解必须 `VIDEO_HANTRO=y` 且 `VIDEO_HANTRO_ROCKCHIP=y`**。6.12 里前者是 tristate、
-   后者是 bool 且 `depends on` 前者；写成 `=m` 时那个 bool 会被 Kconfig 直接丢弃。
+3. **硬解只能是 `VIDEO_HANTRO=m` + `VIDEO_HANTRO_ROCKCHIP=y`**。6.12 里前者是 tristate 且
+   `depends on VIDEO_DEV`，而本 config 是 `MEDIA_SUPPORT=m` / `VIDEO_DEV=m`，把 HANTRO 写 `=y`
+   会被 `olddefconfig` 降回 `m`（写 y 的断言过不了 CI）。模块 `hantro-vpu.ko` 由 rootfs 的
+   `rk3188-modorder.service` 开机加载。
 4. **boot.img 不带 ramdisk**（`ramdisk_size=0`），cmdline 由 `parameter.txt` 提供。
    老 loader 支持这个形态，教程也是这个形态。
 
-## rootfs 分层（沿用原 common.sh / rootfs_inner.sh 的分工）
+## rootfs 构建：一个文件三段
+
+`build_rootfs.sh` 是单文件，`--inner` 参数决定跑哪一段：
 
 ```
-build_rootfs.sh      串流程，负责模块安装、构建戳、卸载、fsck
- └ common.sh         下载+sha256、建 ext4、qemu-arm-static、绑定挂载、发货前审计
- └ rootfs_inner.sh   chroot 内：包、串口、网络、看门狗、性能、内存
+一层 公用层       环境变量、下载与 sha256 校验、建 ext4、qemu-arm-static、挂载、发货前审计
+二层 --inner      chroot 内：apt 源与基础包、发行版精简、串口/网络/看门狗、
+                  性能与内存十二项调优、模块补装、SSH
+三层 主流程       拉包 → 建镜像 → 挂载 → 进 chroot 跑自己（--inner）→ 装内核模块 →
+                  写构建戳 → 容量检查 → 审计 → 卸载 → e2fsck
 ```
 
-为什么拆开：rootfs 里凡是"写什么配置文件"的事都集中在 `rootfs_inner.sh`，
-可以脱离 CI 单独验证——
+以前是 `build_rootfs.sh` + `rootfs/common.sh` + `rootfs/rootfs_inner.sh` 三个文件，
+靠 `cp` 进 chroot 再执行；现在同一个脚本带 `--inner` 进 chroot 执行自己，参数只有一份，
+不会出现"外层改了、内层没跟上"。chroot 内那段可以脱离 CI 单独验证：
 
 ```sh
-TARGET_DIR=/tmp/rt DRY_RUN=1 bash rootfs/rootfs_inner.sh   # 只写文件、不打 sudo
+TARGET_DIR=/tmp/rt DRY_RUN=1 bash build_rootfs.sh --inner   # 只写文件、不打 sudo
 ```
 
-调优清单与撤销方法见 `docs/性能与内存优化.md`。
+调优清单与撤销方法见 `docs/技术参考.md`。
 
 ## 构建
 
-Actions → `rk3188-linux` → Run workflow，勾选五个开关，等 20~40 分钟，
-下载 `rk3188-linux-<档位>-<策略>-<run编号>` 产物（zip 内部就是 `boot.img` + `rootfs.img` + parameter）。
+Actions → `rk3188-linux` → Run workflow，选发行版（默认两个都出）与版本，勾选五个开关，等 20~40 分钟。
+`both` 时是两个 job 并行，各自编一遍内核（每套 job 在自己的 runner 上，互不排队；代价是内核编两次）。
+rootfs 默认 1G，占用超 85% 会提示、超 95% 会失败，遇到就调 `rootfs_size`。
+
+下载 `rk3188-linux-<发行版>-<版本>-<档位>-<策略>.zip`，zip 里是
+`boot.img` + `rootfs.img` + `rk3188-adesk-std-200h-s.dtb` + `parameter*.txt` + `构建说明.txt`。
 
 两套对照的最省事打法：同样的 mali400/hantro/hdmi_stable，只改 `cpu_governor` 跑两次，
-产物文件名自带 `-performance` / `-powersave`，刷完 `cat /etc/rk3188-build` 可核对。
+产物文件名自带 `-performance` / `-powersave`，刷完 `cat /etc/rk3188-build` 可核对（这一行带 distro 与内核版本）。
 
 ## 产物在哪（Artifacts 与 Releases 都有）
 
@@ -91,11 +143,11 @@ Actions → `rk3188-linux` → Run workflow，勾选五个开关，等 20~40 分
 
 | 位置 | 名称 | 能留多久 |
 |---|---|---|
-| Actions → 本次 run 页面底部 Artifacts | `rk3188-linux-<档位>-<策略>-<run编号>` | 默认 90 天后过期 |
-| 仓库 **Releases** 页 | tag `rk3188-<档位>-<策略>-r<run编号>` | 永久 |
+| Actions → 本次 run 页面底部 Artifacts | `rk3188-linux-<发行版>-<版本>-<档位>-<策略>-r<run编号>` | 默认 90 天后过期 |
+| 仓库 **Releases** 页 | tag `rk3188-<发行版>-<版本>-<档位>-<策略>-r<run编号>` | 永久 |
 
 Releases 的说明正文就是包内那份 `构建说明.txt` 再加 `sha256 / 大小 / commit`，
-落地后可以 `sha256sum rk3188-linux-<档位>-<策略>.zip` 跟页面上的值对比，确认没下坏。
+落地后可以 `sha256sum rk3188-linux-<发行版>-<版本>-<档位>-<策略>.zip` 跟页面上的值对比，确认没下坏。
 
 同一个 run 重跑（Re-run）会先删掉同名 release 再重建，不会因资产重名失败。
 新建的 release 默认会被 GitHub 标成 latest，手上只会有一套包时正好；
@@ -106,10 +158,13 @@ Releases 的说明正文就是包内那份 `构建说明.txt` 再加 `sha256 / �
 1. 进 loader 模式（按住 reset 上电，或短接），用 `RKDevTool` / `upgrade_tool`；
 2. `boot.img` → boot 分区（0x00008000@0x00002000）；
 3. `rootfs.img` → rootfs 分区（从 24MB 起，`blkdevparts=mmcblk1:-@24M(rootfs)`）；
+   `rootfs.img` 只有 1G，而分区是"从 24MB 起到盘尾"（约 3.9G）：文件系统先按镜像大小用，
+   想把剩余空间吃下来，刷完在板上跑一次 `grow-rootfs`（`resize2fs` 在线扩，不进启动路径）。
 4. `parameter.txt` → parameter（loader 读 CMDLINE）。
    系统起不来时换成 `parameter-shell.txt`（`init=/bin/sh`），串口直接进 shell 修。
 
-串口：UART2，115200 8N1，物理口就是板上的 TTL 排针。默认 root 密码 `root`，SSH 走 eth0。
+串口：UART2，115200 8N1，物理口就是板上的 TTL 排针。root 密码默认 `root123`（页面可改），SSH 走 eth0；
+刷完 `cat /etc/rk3188-build` 能看到这次的 distro / 内核 / rootfs 大小 / MAC / 密码策略来源。
 
 ## 已知事项
 
