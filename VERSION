@@ -1,6 +1,4 @@
-规范版 v4
+规范版 v5
 kernel 6.12.117 / Ubuntu Base 22.04.5 armhf
-修正 v3 的两处配置断言：去掉 6.12 不存在的 OF_PARTITION；hantro 改为 HANTRO=m + ROCKCHIP=y
-新增 hantro-vpu.ko 编译与入盘双重校验
-五个编译开关：mali400 / hantro / hdmi_stable / cpu_max_mhz / cpu_governor
+修正 dtb 编译目标：make rockchip/<dtb>（相对 arch/arm/boot/dts 的短路径）
 2026-12-18
