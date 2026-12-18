@@ -89,6 +89,11 @@ on:
         required: false
         type: boolean
         default: true
+      hdmi_stable:
+        description: 'MS7210 输出稳定性修复（0007：CTS 连续两次判稳 + 第二遍掉锁当场补救 + 60s 状态监视）。关掉 = ms7210 与归档基线逐字节一致'
+        required: false
+        type: boolean
+        default: true
 
 permissions:
   contents: write
@@ -201,6 +206,7 @@ jobs:
       # 但 workflow_call 或手改 yml 时可能是字符串，两种都认，避免 true 撞上判 yes 的代码。
       ENABLE_MALI400: ${{ (inputs.mali400 == false || inputs.mali400 == 'false') && 'no' || 'yes' }}
       ENABLE_HANTRO: ${{ (inputs.hantro == false || inputs.hantro == 'false') && 'no' || 'yes' }}
+      ENABLE_HDMI_STABLE: ${{ (inputs.hdmi_stable == false || inputs.hdmi_stable == 'false') && 'no' || 'yes' }}
 
     steps:
     - name: 1. 检出代码
@@ -326,6 +332,7 @@ jobs:
         echo "===== 图形/硬解开关 ====="
         echo "  mali400 = ${ENABLE_MALI400}   （GPU：内核 lima + Mesa + kmscube）"
         echo "  hantro  = ${ENABLE_HANTRO}   （H.264：hantro-vpu 模块）"
+        echo "  hdmi_stable = ${ENABLE_HDMI_STABLE}   （MS7210 输出稳定性修复 0007）"
         if [ "${ENABLE_MALI400}" = "yes" ]; then
           sudo install -m 755 "$GITHUB_WORKSPACE/tools/gpu-check.sh" \
             "$GITHUB_WORKSPACE/usb_pure_rootfs/usr/local/sbin/gpu-check.sh"
@@ -809,15 +816,23 @@ jobs:
           rm -f "$f"
           echo "  🧹 删除 $(basename "$f")（编号已废弃：内容并入 0001/0002/0003）"
         done
-        PATCHES=("$GITHUB_WORKSPACE"/kernel/patches/*.patch)
+        # 主补丁固定三个；0007 是 ms7210 时序稳定性修复，按 hdmi_stable 开关决定打不打。
+        PATCHES=("$GITHUB_WORKSPACE"/kernel/patches/000[123]-*.patch)
         if [ ${#PATCHES[@]} -ne 3 ]; then
-          echo "❌ kernel/patches 下应为 3 个补丁，实际 ${#PATCHES[@]} 个："
+          echo "❌ 0001/0002/0003 三个主补丁必须都在，实际 ${#PATCHES[@]} 个："
           for p in "${PATCHES[@]}"; do echo "   - $(basename "$p")"; done
-          echo "   应只有 0001-board-platform / 0002-audio-es8316-i2s / 0003-hdmi-ms7210-optional"
+          echo "   应为 0001-board-platform / 0002-audio-es8316-i2s / 0003-hdmi-ms7210-optional"
           exit 1
         fi
+        if [ "${ENABLE_HDMI_STABLE}" = "yes" ]; then
+          P0007="$GITHUB_WORKSPACE/kernel/patches/0007-hdmi-tx-stability.patch"
+          [ -f "$P0007" ] || { echo "❌ hdmi_stable=yes，但缺 ${P0007}"; exit 1; }
+          PATCHES+=("$P0007")
+        fi
         echo "  = 补丁清单：$(basename "${PATCHES[0]}") / $(basename "${PATCHES[1]}") / $(basename "${PATCHES[2]}")"
-        [ ${#PATCHES[@]} -gt 0 ] || { echo "❌ kernel/patches 下没有 .patch"; exit 1; }
+        if [ ${#PATCHES[@]} -eq 4 ]; then
+          echo "    + $(basename "${PATCHES[3]}")（hdmi_stable=yes）"
+        fi
         for p in "${PATCHES[@]}"; do
           name=$(basename "$p")
           patch -p1 --dry-run --forward < "$p" > /dev/null \
@@ -825,6 +840,22 @@ jobs:
           patch -p1 --forward --no-backup-if-mismatch < "$p" > /dev/null
           echo "  ✅ $name"
         done
+        # 0007 双向校验：开了就必须真进代码，关了就必须一点不剩
+        HDMI_C=drivers/video/ms7210/ms7210.c
+        if [ "${ENABLE_HDMI_STABLE}" = "yes" ]; then
+          grep -q "ms7210_watch_work" "$HDMI_C" \
+            || { echo "❌ hdmi_stable=yes 但 watch 函数没进 $HDMI_C"; exit 1; }
+          grep -q "now && prev" "$HDMI_C" \
+            || { echo "❌ hdmi_stable=yes 但 CTS 连续两次判稳没进 $HDMI_C"; exit 1; }
+          grep -q "TX CTS lost after second program" "$HDMI_C" \
+            || { echo "❌ hdmi_stable=yes 但第二遍掉锁补救没进 $HDMI_C"; exit 1; }
+          echo "  ✅ 0007 已生效：CTS 连续两次判稳 / 第二遍掉锁当场补救 / 60s 状态监视"
+        else
+          if grep -q "ms7210_watch_work" "$HDMI_C"; then
+            echo "❌ hdmi_stable=no，但 $HDMI_C 里出现了 0007 的内容"; exit 1
+          fi
+          echo "  ✅ hdmi_stable=no：0007 未打，ms7210 与归档基线的同一版本逐字节一致"
+        fi
         # ============================================================
         # 音频增益代码的硬校验
         #   证明了"写会落地"，但也发现芯片空闲下电会丢寄存器；
