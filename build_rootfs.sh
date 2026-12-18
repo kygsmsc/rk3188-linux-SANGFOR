@@ -102,52 +102,67 @@ die()  { echo "❌ $*" >&2; exit 1; }
 
 # ---------------------------------------------------------------- 下载与校验
 # Ubuntu：按 SHA256SUMS 里真实存在的文件名选包，不靠"版本号猜文件名"
+# 注意：这里不能用 ( cd ... ) 子 shell。BASE_TARBALL 必须赋值给调用者（mount_fs_img 用它
+# 决定 .tar.gz / .tar.xz 怎么解包），而子 shell 里的赋值一出版本就丢了 ——
+# CI 曾因此报「❌ 不认识的包类型：」，即 BASE_TARBALL 是空串。
 fetch_ubuntu_base() {
   local sums="$CACHE_DIR/SHA256SUMS.ubuntu"
+  local oldpwd="$PWD"
+  local pat files expected url actual
   mkdir -p "$CACHE_DIR"
-  ( cd "$CACHE_DIR"
-    wget -q -O "$sums" "${BASE_URL}/SHA256SUMS" || die "取不到 ${BASE_URL}/SHA256SUMS"
+  cd "$CACHE_DIR" || die "进不去 $CACHE_DIR"
 
-    local pat files file expected
-    if echo "$UBUNTU_VERSION" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$'; then
-      # 精确点版本：必须存在，不存在就明确报错
-      pat="^ubuntu-base-${UBUNTU_VERSION}-base-${UBUNTU_ARCH}\.tar\.gz$"
-      files=$(awk '{n=$2; sub(/^\*/,"",n); print n}' "$sums" | grep -E "$pat" || true)
-      [ -n "$files" ] || die "源里没有 ubuntu-base-${UBUNTU_VERSION}-base-${UBUNTU_ARCH}.tar.gz（试试只写 22.04）"
-      BASE_TARBALL="$files"
-    else
-      # 只给系列号：取该系列最大点版本（22.04 → 22.04.5）
-      pat="^ubuntu-base-${UBUNTU_VERSION}\.[0-9]+-base-${UBUNTU_ARCH}\.tar\.gz$"
-      BASE_TARBALL=$(awk '{n=$2; sub(/^\*/,"",n); print n}' "$sums" | grep -E "$pat" | sort -V | tail -1 || true)
-      [ -n "$BASE_TARBALL" ] || die "源里找不到 ${UBUNTU_VERSION}.x 的 armhf base 包"
-      log "按系列取到最新点版本：$BASE_TARBALL"
-    fi
+  # 清单文件小但偶发抖动，重试几次；连不上就直接失败（后面没法校哈希）
+  wget -q --tries=3 --waitretry=5 --timeout=60 -O "$sums" "${BASE_URL}/SHA256SUMS" \
+    || die "取不到 ${BASE_URL}/SHA256SUMS（网络问题，稍后重跑；已下好的包在缓存里不会重下）"
 
-    expected=$(awk -v f="$BASE_TARBALL" '{n=$2; sub(/^\*/,"",n); if (n==f) print $1}' "$sums")
-    [ -n "$expected" ] || die "SHA256SUMS 里没有 $BASE_TARBALL 的哈希"
+  if echo "$UBUNTU_VERSION" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+    # 精确点版本：必须存在，不存在就明确报错（不静默退化成别的版本）
+    pat="^ubuntu-base-${UBUNTU_VERSION}-base-${UBUNTU_ARCH}\.tar\.gz$"
+    files=$(awk '{n=$2; sub(/^\*/,"",n); print n}' "$sums" | grep -E "$pat" || true)
+    [ -n "$files" ] || die "源里没有 ubuntu-base-${UBUNTU_VERSION}-base-${UBUNTU_ARCH}.tar.gz（试试只写 22.04）"
+    BASE_TARBALL="$files"
+  else
+    # 只给系列号：取该系列最大点版本（22.04 → 22.04.5）
+    pat="^ubuntu-base-${UBUNTU_VERSION}\.[0-9]+-base-${UBUNTU_ARCH}\.tar\.gz$"
+    BASE_TARBALL=$(awk '{n=$2; sub(/^\*/,"",n); print n}' "$sums" | grep -E "$pat" | sort -V | tail -1 || true)
+    [ -n "$BASE_TARBALL" ] || die "源里找不到 ${UBUNTU_VERSION}.x 的 armhf base 包"
+    log "按系列取到最新点版本：$BASE_TARBALL"
+  fi
 
-    local url="${BASE_URL}/${BASE_TARBALL}"
-    if [ "$DRY_RUN" = "1" ]; then
-      log "[dry] 将下载 $url"
-      log "[dry] 期望 sha256 $expected"
-      return 0
-    fi
+  expected=$(awk -v f="$BASE_TARBALL" '{n=$2; sub(/^\*/,"",n); if (n==f) print $1}' "$sums")
+  [ -n "$expected" ] || die "SHA256SUMS 里没有 $BASE_TARBALL 的哈希"
 
-    log "下载 ${BASE_TARBALL}"
-    # 缓存里先验完整性：截断的包解到一半才报错，最费时间
-    if [ -f "$BASE_TARBALL" ] && ! tar -tzf "$BASE_TARBALL" >/dev/null 2>&1; then
-      rm -f "$BASE_TARBALL"
-    fi
-    [ -f "$BASE_TARBALL" ] || wget -q -c --tries=5 --timeout=60 "$url" || die "下载失败：$url"
-    local actual
-    actual=$(sha256sum "$BASE_TARBALL" | cut -d' ' -f1)
-    [ "$actual" = "$expected" ] || die "sha256 不符：期望 $expected 实际 $actual"
-    log "sha256 校验通过"
-  ) || exit 1
-  [ "$DRY_RUN" = "1" ] || [ -s "$CACHE_DIR/$BASE_TARBALL" ] || die "base tar 缺失：$CACHE_DIR/$BASE_TARBALL"
+  url="${BASE_URL}/${BASE_TARBALL}"
+  if [ "$DRY_RUN" = "1" ]; then
+    log "[dry] 将下载 $url"
+    log "[dry] 期望 sha256 $expected"
+    cd "$oldpwd" || true
+    return 0
+  fi
+
+  log "下载 ${BASE_TARBALL}"
+  # 缓存里先验完整性：截断的包解到一半才报错，最费时间
+  if [ -f "$BASE_TARBALL" ] && ! tar -tzf "$BASE_TARBALL" >/dev/null 2>&1; then
+    rm -f "$BASE_TARBALL"
+  fi
+  # 必须显式 -O 指定落地文件名：wget 默认按 URL 末段命名，Ubuntu 恰好同名才没出事，
+  # Debian 的 URL 末段是 rootfs.tar.xz，不用 -O 就会存成另一个名字、后面 sha256sum 找不到。
+  if [ ! -s "$BASE_TARBALL" ]; then
+    wget -q --tries=3 --timeout=120 -O "$BASE_TARBALL" "$url" \
+      || die "下载失败：$url（重跑会复用缓存，已下好的不会重下）"
+  fi
+  actual=$(sha256sum "$BASE_TARBALL" | cut -d' ' -f1)
+  [ "$actual" = "$expected" ] || die "sha256 不符：期望 $expected 实际 $actual"
+  log "sha256 校验通过"
+
+  cd "$oldpwd" || die "回不到 $oldpwd"
+  [ -s "$CACHE_DIR/$BASE_TARBALL" ] || die "base tar 缺失：$CACHE_DIR/$BASE_TARBALL"
 }
 
 # Debian：LXC 预构建 rootfs，快照目录钉死；同目录 SHA256SUMS 校验
+# 这里不再用 ( cd ... ) 子 shell：子 shell 里的 die/exit 要额外 || exit 1 才冒泡，
+# 而且文件名、缓存判断都得靠 PWD，出过事。统一用 $CACHE_DIR 绝对路径，一条道走到底。
 fetch_debian_rootfs() {
   local base="${LXC_BASE}/debian/${DEBIAN_SUITE}/${DEBIAN_ARCH}/default"
   local snap="$DEBIAN_SNAPSHOT"
@@ -164,42 +179,54 @@ fetch_debian_rootfs() {
   local enc="${snap//:/%3A}"
   local dir_url="${base}/${enc}"
   local url="${dir_url}/rootfs.tar.xz"
-  BASE_TARBALL="debian-${DEBIAN_SUITE}-${DEBIAN_ARCH}-$(echo "$snap" | tr ':' '_').rootfs.tar.xz"
+  local tag="debian-${DEBIAN_SUITE}-${DEBIAN_ARCH}-$(echo "$snap" | tr ':' '_')"
+  BASE_TARBALL="${tag}.rootfs.tar.xz"          # 必须赋值给调用者，mount_fs_img 靠它选解包方式
+  local tar="$CACHE_DIR/$BASE_TARBALL"
+  local sums="$CACHE_DIR/SHA256SUMS.${tag}"
 
   if [ "$DRY_RUN" = "1" ]; then
     log "[dry] 将下载 $url"
+    log "[dry] 落地为 $tar"
     log "[dry] 快照 $snap"
     return 0
   fi
 
   mkdir -p "$CACHE_DIR"
-  ( cd "$CACHE_DIR"
-    local sums="SHA256SUMS.debian-${DEBIAN_SUITE}-$(echo "$snap" | tr ':' '_')"
-    wget -q -O "$sums" "${dir_url}/SHA256SUMS" || die "取不到 ${dir_url}/SHA256SUMS（快照名对吗？）"
-    local expected
-    expected=$(awk '{n=$2; sub(/^\*/,"",n); if (n=="rootfs.tar.xz") print $1}' "$sums")
-    [ -n "$expected" ] || die "SHA256SUMS 里没有 rootfs.tar.xz 的哈希"
+  # images.linuxcontainers.org 偶尔抖；取不到清单就换 CDN 节点，URL 结构完全相同
+  if ! wget -q -O "$sums" "${dir_url}/SHA256SUMS"; then
+    local fb="https://sgp1mirror01.do.images.linuxcontainers.org/images/debian/${DEBIAN_SUITE}/${DEBIAN_ARCH}/default/${enc}"
+    log "主站拿不到 SHA256SUMS，换 CDN 节点"
+    if wget -q -O "$sums" "${fb}/SHA256SUMS"; then
+      dir_url="$fb"; url="${dir_url}/rootfs.tar.xz"
+    else
+      die "取不到 SHA256SUMS：${dir_url} 与 CDN 节点都失败（快照名对吗？）"
+    fi
+  fi
+  local expected actual
+  expected=$(awk '{n=$2; sub(/^\*/,"",n); if (n=="rootfs.tar.xz") print $1}' "$sums")
+  [ -n "$expected" ] || die "SHA256SUMS 里没有 rootfs.tar.xz 的哈希"
 
+  # 缓存先自检：xz -t 过不了就是上次下坏了，删掉重下
+  if [ -f "$tar" ] && ! xz -t "$tar" >/dev/null 2>&1; then
+    log "缓存里的 $BASE_TARBALL 解不开，删掉重下"
+    rm -f "$tar"
+  fi
+  if [ ! -s "$tar" ]; then
     log "下载 Debian $DEBIAN_SUITE $DEBIAN_ARCH rootfs（快照 $snap）"
-    if [ -f "$BASE_TARBALL" ] && ! xz -t "$BASE_TARBALL" >/dev/null 2>&1; then
-      rm -f "$BASE_TARBALL"
+    # 显式 -O：URL 末段是 rootfs.tar.xz，不指定就会落成这个名字，和 $BASE_TARBALL 对不上
+    if ! wget -q --tries=3 --timeout=300 -O "$tar" "$url"; then
+      echo "❌ 下载失败：$url" >&2
+      echo "   该 suite 现有快照（挑一个填进 debian_snapshot）：" >&2
+      wget -q -O - "$base/" 2>/dev/null \
+        | grep -oE '[0-9]{8}_[0-9]{2}%3A[0-9]{2}' | sort -V | tail -5 | sed 's/%3A/:/;s/^/     /' >&2
+      rm -f "$tar"
+      exit 1
     fi
-    if [ ! -f "$BASE_TARBALL" ]; then
-      if ! wget -q -c --tries=5 --timeout=120 "$url"; then
-        echo "❌ 下载失败：$url"
-        echo "   该 suite 现有快照（挑一个填进 debian_snapshot）："
-        wget -q -O - "$base/" 2>/dev/null \
-          | grep -oE '[0-9]{8}_[0-9]{2}%3A[0-9]{2}' | sort -V | tail -5 | sed 's/%3A/:/;s/^/     /'
-        exit 1
-      fi
-    fi
-    local actual
-    actual=$(sha256sum "$BASE_TARBALL" | cut -d' ' -f1)
-    [ "$actual" = "$expected" ] || die "sha256 不符：期望 $expected 实际 $actual"
-    xz -t "$BASE_TARBALL" >/dev/null 2>&1 || die "$BASE_TARBALL 解压自检失败（下载被截断？）"
-    log "sha256 + xz 自检通过"
-  ) || exit 1
-  [ -s "$CACHE_DIR/$BASE_TARBALL" ] || die "Debian rootfs 缺失：$CACHE_DIR/$BASE_TARBALL"
+  fi
+  actual=$(sha256sum "$tar" | cut -d' ' -f1)
+  [ "$actual" = "$expected" ] || { rm -f "$tar"; die "sha256 不符：期望 $expected 实际 ${actual:-空}（已删除坏缓存，重跑会重下）"; }
+  xz -t "$tar" >/dev/null 2>&1 || { rm -f "$tar"; die "$BASE_TARBALL 解压自检失败（下载被截断，已删除）"; }
+  log "sha256 + xz 自检通过（$BASE_TARBALL）"
 }
 
 fetch_base() {
@@ -236,15 +263,22 @@ mk_fs_img() {
 
 mount_fs_img() {
   MNT="${MNT:-/mnt/rkrootfs}"
-  $SUDO mkdir -p "$MNT"
-  $SUDO mount -o loop "$ROOTFS_IMG" "$MNT" || die "loop 挂载失败"
 
+  # 先验包、再挂载：不然挂上了才发现包名不对，会留一个挂着 loop 的目录
+  [ -n "${BASE_TARBALL:-}" ] || die "BASE_TARBALL 为空（fetch_base 没把文件名交出来，检查它的 cd 是否写在子 shell 里）"
+  [ -s "$CACHE_DIR/$BASE_TARBALL" ] || die "找不到 rootfs 包：$CACHE_DIR/$BASE_TARBALL"
   # 两种包按后缀解：ubuntu 是 .tar.gz，debian(LXC) 是 .tar.xz
   case "$BASE_TARBALL" in
-    *.tar.gz) $SUDO tar --numeric-owner -xzf "$CACHE_DIR/$BASE_TARBALL" -C "$MNT" || die "解包失败：$BASE_TARBALL" ;;
-    *.tar.xz) $SUDO tar --numeric-owner -xJf "$CACHE_DIR/$BASE_TARBALL" -C "$MNT" || die "解包失败：$BASE_TARBALL" ;;
-    *)        die "不认识的包类型：$BASE_TARBALL" ;;
+    *.tar.gz) local tarflag=z comp=gzip ;;
+    *.tar.xz) local tarflag=J comp=xz ;;
+    *)        die "不认识的包类型：<$BASE_TARBALL>" ;;
   esac
+  # 完整性再挡一道：sha256 保证内容对，这里保证流本身可解（截断的包解到一半才炸最亏）
+  $comp -t "$CACHE_DIR/$BASE_TARBALL" >/dev/null 2>&1 || die "压缩包损坏，解不开：$BASE_TARBALL"
+
+  $SUDO mkdir -p "$MNT"
+  $SUDO mount -o loop "$ROOTFS_IMG" "$MNT" || die "loop 挂载失败"
+  $SUDO tar --numeric-owner -x"${tarflag}"f "$CACHE_DIR/$BASE_TARBALL" -C "$MNT" || die "解包失败：$BASE_TARBALL"
   $SUDO chown root:root "$MNT"
 
   # 之前踩过：resolv.conf 是符号链接时 cp 会写到宿主机去
@@ -911,8 +945,20 @@ ls -l "$ROOTFS_IMG"
 log "rootfs.img 完成"
 }
 
+# 只验下载链路：解析文件名 + 下载 + sha256，不建镜像不挂载（本地和 CI 都能先跑一遍）
+fetch_only() {
+  fetch_base
+  log "BASE_TARBALL = ${BASE_TARBALL:-（空）}"
+  case "$BASE_TARBALL" in
+    *.tar.gz|*.tar.xz) log "包类型可识别：${BASE_TARBALL##*.}" ;;
+    *) die "不认识的包类型：<$BASE_TARBALL>" ;;
+  esac
+  log "下载链路 OK（未建镜像、未挂载）"
+}
+
 case "${1:-}" in
-  --inner) inner_main ;;
-  "")      main ;;
-  *)       echo "用法：$0 [--inner]" >&2; exit 2 ;;
+  --inner)      inner_main ;;
+  --fetch-only) fetch_only ;;
+  "")           main ;;
+  *)            echo "用法：$0 [--inner|--fetch-only]" >&2; exit 2 ;;
 esac

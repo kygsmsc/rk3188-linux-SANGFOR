@@ -1,4 +1,4 @@
-规范版 v10
+规范版 v11
 kernel 6.12.117（页面可改）/ Ubuntu Base 22.04.5 或 Debian bookworm armhf
 v6: boot.img 头部校验改 8 字段
 v7: rootfs label 自检改 e2label + debugfs 关键文件检查
@@ -16,4 +16,14 @@ v10: 新增三个页面输入：root_password（默认 root123）、mac_addr（�
      工程瘦身：build_rootfs.sh + rootfs/common.sh + rootfs/rootfs_inner.sh 合成单文件
      build_rootfs.sh（--inner 在 chroot 内执行自己）；四个补丁合并成两个；
      两篇文档合并成 docs/技术参考.md；文件数 16 → 11
+v11: 修 CI 首跑即红：fetch_ubuntu_base 原来用 ( cd ... ) 子 shell 包住，BASE_TARBALL 赋在
+     子 shell 里、出来就是空串，mount_fs_img 的 case 落到 *) 报「不认识的包类型：」；
+     改成 cd + oldpwd 回来，赋值落在函数作用域。mount_fs_img 前加空值防御（报含糊错改报
+     明确原因）；新增 --fetch-only 预检（只做文件名解析 + 下载 + sha256，不建镜像不挂载，
+     本地和 CI 都能先跑一遍，不用等 20 分钟到挂载才发现）
+     Debian 侧同一类病、另一种表现：wget 没写 -O，URL 末段是 rootfs.tar.xz，
+     文件就落成 rootfs.tar.xz，脚本却按 debian-bookworm-armhf-<快照>.rootfs.tar.xz
+     去找，sha256sum 直接报 No such file；顺带把 ( cd ... ) 子 shell 整段拆掉，
+     改全绝对路径（$CACHE_DIR/$BASE_TARBALL），坏缓存自动识别删除重下，
+     主站取不到 SHA256SUMS 时自动换 CDN 节点，清单下载加重试
 2026-12-18

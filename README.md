@@ -125,6 +125,25 @@ TARGET_DIR=/tmp/rt DRY_RUN=1 bash build_rootfs.sh --inner   # 只写文件、不
 
 调优清单与撤销方法见 `docs/技术参考.md`。
 
+下载这段也能单独验证（不建镜像、不挂载，一分钟）：
+
+```sh
+DISTRO=ubuntu UBUNTU_VERSION=22.04.5 bash build_rootfs.sh --fetch-only
+DISTRO=debian DEBIAN_SUITE=bookworm DEBIAN_SNAPSHOT=20261217_05:34 \
+  bash build_rootfs.sh --fetch-only
+```
+
+它打印解析出的包名、落地文件、sha256 结果，最后断言包类型可识别（`gz` / `xz`）。
+早先 CI 首跑就红的两条日志，都是这一层没走对，跑一遍预检就能提前拦住：
+
+| 现象 | 真实原因 |
+| --- | --- |
+| `❌ 不认识的包类型：`（冒号后空） | `BASE_TARBALL` 空串 —— 赋值写在 `( cd ... )` 子 shell 里，出了子 shell 就丢 |
+| `sha256sum: debian-...tar.xz: No such file` | `wget` 没写 `-O`，文件按 URL 末段存成 `rootfs.tar.xz`，脚本却按自定义名去找 |
+
+两条规则现在写死在代码里：**下载一律 `wget -O <绝对路径>`**，**给调用者传值的变量不许在子 shell 里赋值**。
+预检也是真下载（Ubuntu 27MB / Debian 79MB），缓存在 `cache/` 下，第二次跑零下载。
+
 ## 构建
 
 Actions → `rk3188-linux` → Run workflow，选发行版（默认两个都出）与版本，勾选五个开关，等 20~40 分钟。
