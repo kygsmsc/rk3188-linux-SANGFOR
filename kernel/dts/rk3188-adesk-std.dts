@@ -81,7 +81,7 @@
 		 * 钉成 64M 等于把这台机器上白留的 192MB 还回去（zram 之外最大的一笔）。
 		 */
 		stdout-path = "serial2:115200n8"; /* 只给 earlycon 用：那时还没有显存可画 */
-		bootargs = "earlyprintk keep_bootcon console=ttyS2,115200 console=tty0 fbcon=nodefer root=/dev/mmcblk1p1 rootfstype=ext4 rw rootwait init=/sbin/init blkdevparts=mmcblk1:-@24M(rootfs) mtdparts=rk29xxnand:0x00008000@0x00002000(boot),-@0x0000A000(rootfs) dwc_driver=2 usbcore.autosuspend=-1 dwc2.power_down=0 clk_ignore_unused pd_ignore_unused panic=10 cma=64M consoleblank=0";
+		bootargs = "earlyprintk keep_bootcon console=ttyS2,115200 console=tty0 fbcon=nodefer root=/dev/mmcblk1p1 rootfstype=ext4 rw rootwait init=/sbin/init blkdevparts=mmcblk1:-@24M(rootfs) mtdparts=rk29xxnand:0x00008000@0x00002000(boot),-@0x0000A000(rootfs) dwc_driver=2 usbcore.autosuspend=-1 dwc2.power_down=0 clk_ignore_unused pd_ignore_unused panic=10 cma=64M";
 	};
 
 	memory@60000000 {
@@ -104,32 +104,6 @@
 		#address-cells = <1>;
 		#size-cells = <1>;
 		ranges;
-
-		/* pstore/ramoops：把上一次 panic/oops 的内核日志留在内存里。
-		 *
-		 * 为什么现在才加：journald 是 Storage=volatile（为省 eMMC），
-		 * 一旦意外重启，现场立刻消失，之前那次"apt 卡 43%"就只能靠猜。
-		 * ramoops 由内核直接写这块保留内存，重启后读 /sys/fs/pstore/ 即可，
-		 * 不经过任何用户态、也不占用 eMMC 寿命。
-		 *
-		 * 位置放在 1GB 顶端往下 2MiB（memory 到 0x9FFFFFFF）：
-		 *   kernel zImage 在 0x60408000、DTB 在 0x61F00000 附近、CMA 64MiB，
-		 *   顶端这 2MiB 与它们都不相交。
-		 * 刻意不写 no-map：no-map 会让内核无法映射这块内存，
-		 * ramoops 自己就写不进去了。
-		 *
-		 * 已知不确定：冷启动时 loader 会重新初始化 DDR，内容可能丢；
-		 * 若实测读不到，改用 pstore/blk 落到独立分区。
-		 * 验证方法：echo c > /proc/sysrq-trigger，重启后看
-		 *   ls /sys/fs/pstore/ 与 cat /sys/fs/pstore/dmesg-ramoops-0
-		 * 子区大小：record 512K + console 512K + pmsg 256K = 1.25MiB < 2MiB。 */
-		ramoops: ramoops@9fc00000 {
-			compatible = "ramoops";
-			reg = <0x9fc00000 0x00200000>;
-			record-size = <0x00080000>;
-			console-size = <0x00080000>;
-			pmsg-size = <0x00040000>;
-		};
 	};
 
 	vcc_sys: vsys-regulator {
@@ -971,32 +945,10 @@
  * mainline 的 rk3xxx.dtsi 里 wdt@2004c000 是 status = "disabled"，这里打开。
  * 用途是"保命"而不是"修好"：实机 5 次冷启动卡 2 次（7.28s USB 枚举 /
  * 9.76s ms7210 第二遍 program），卡住后串口一行不出、灯也不动。
- * 打开 dw_wdt 后由 systemd 用 RuntimeWatchdogSec=60s 喂狗（rootfs 里有
+ * 打开 dw_wdt 后由 systemd 用 RuntimeWatchdogSec=30s 喂狗（rootfs 里有
  * /etc/systemd/system.conf.d/50-watchdog.conf + 99-watchdog.rules 的符号链接），
  * 一旦饿死 30s 就由硬件复位整机 —— 不用再手动拔电。
  */
 &wdt {
-	status = "okay";
-};
-
-
-/* ============================================================
- * 试验开关：Mali-400 GPU（lima）
- * ------------------------------------------------------------
- * 主线的 gpu@10090000（rk3xxx.dtsi）默认 status = "disabled"：
- * 上游已经把地址、时钟（ACLK_GPU 同时作 bus/core）、复位 SRST_GPU、
- * gp + gpmmu + pp0..pp3（含各自 mmu）共 10 个中断、RK3188_PD_GPU
- * 电源域都写好了，只是没人在这块板上验证过，所以默认关着。
- *
- * 打开它 + CONFIG_DRM_LIMA，才会有 /dev/dri/renderD128 这个渲染节点；
- * 显示仍旧走原来的 VOP，lima 只负责画，显示由 kmsro 配对。
- *
- * 注意：ACLK_GPU 的 assigned-clock-rates 还是上游默认的 100MHz。
- * 跑通后再抬到 400MHz；抬之前先确认 dclk_lcdc0 仍是 148.5MHz、
- * eMMC 仍是 48MHz —— 改 GPU 时钟可能动到 GPLL，而 dclk 正是 GPLL/6。
- *
- * 回退：把 status 改回 "disabled"（或刷回稳定版包）。
- * ============================================================ */
-&gpu {
 	status = "okay";
 };

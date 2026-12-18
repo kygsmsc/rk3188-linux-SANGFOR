@@ -50,6 +50,24 @@ fi
 say "eMMC speed and irq"
 dmesg | grep -m1 "Bus speed (slot"
 grep -E "dw-mci:" /proc/interrupts
+# eMMC 中断本该被 /usr/local/sbin/irq-affinity.sh 钉到 CPU2（mask 4）。
+# 这一段就是"到底绑上没有"的现场证据：smp_affinity_list 必须是 2，
+# 如果还是 0，说明 irq-affinity.service 没跑或没匹配上中断名。
+for irq in $(awk '/dw-mci/ { gsub(":", "", $1); print $1 }' /proc/interrupts); do
+    if [ -r "/proc/irq/$irq/smp_affinity_list" ]; then
+        AFF=$(cat "/proc/irq/$irq/smp_affinity_list")
+        if [ "$AFF" = "2" ]; then
+            ok "irq $irq (dw-mci) affinity = $AFF (CPU2, as intended)"
+        else
+            no "irq $irq (dw-mci) affinity = $AFF (want 2; check irq-affinity.service)"
+        fi
+    else
+        no "irq $irq has no smp_affinity_list"
+    fi
+done
+systemctl is-active irq-affinity.service 2>/dev/null \
+    && ok "irq-affinity.service active" \
+    || no "irq-affinity.service not active - eMMC irq stays on CPU0"
 
 say "Mesa user space"
 DRI_DIR="$(ls -d /usr/lib/*-linux-gnueabihf/dri 2>/dev/null | head -1)"

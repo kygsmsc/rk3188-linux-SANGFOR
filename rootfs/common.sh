@@ -38,6 +38,9 @@ CUSTOM_MAC="${CUSTOM_MAC:-}"
 # rootfs_inner.sh 用它写 /etc/emac-net.conf 的 MAC_ADDR，做 DTS 之外的运行时兜底。
 ETH_MAC="${ETH_MAC:-}"
 MINIMAL_MODE="${MINIMAL_MODE:-no}"
+# INSTALL_MESA：由 build.yml 的 mali400 开关归一成 yes/no 后传进来。
+# 只有 yes 时 rootfs_inner.sh 才装 Mesa 五包 + kmscube；否则一行不执行。
+INSTALL_MESA="${INSTALL_MESA:-no}"
 ROOT_PASSWORD="${ROOT_PASSWORD:-root123}"
 TIMEZONE="${TIMEZONE:-Asia/Shanghai}"
 LOCALES="${LOCALES:-en_US.UTF-8 zh_CN.UTF-8}"
@@ -68,7 +71,7 @@ fi
 echo "==> [common.sh] DISTRO=$DISTRO  CODENAME=$UBUNTU_CODENAME  ARCH=$UBUNTU_ARCH"
 echo "==> [common.sh] TARGET_HOSTNAME=$TARGET_HOSTNAME"
 echo "==> [common.sh] CUSTOM_MAC=${CUSTOM_MAC:-(未设置)}  ETH_MAC=${ETH_MAC:-(未设置)}"
-echo "==> [common.sh] MINIMAL_MODE=$MINIMAL_MODE"
+echo "==> [common.sh] MINIMAL_MODE=$MINIMAL_MODE  INSTALL_MESA=$INSTALL_MESA"
 [ "$DISTRO" = "ubuntu" ] && echo "==> [common.sh] BASE_URL=$BASE_URL  MIRROR=$MIRROR"
 [ "$DISTRO" = "armbian" ] && echo "==> [common.sh] ARMBIAN_BOARD=$ARMBIAN_BOARD RELEASE=$ARMBIAN_RELEASE BRANCH=$ARMBIAN_BRANCH"
 
@@ -353,7 +356,7 @@ run_inner() {
     UBUNTU_CODENAME="$UBUNTU_CODENAME" CUSTOM_MAC="$CUSTOM_MAC" \
     ETH_MAC="$ETH_MAC" \
     MINIMAL_MODE="$MINIMAL_MODE" \
-    INSTALL_MESA="${INSTALL_MESA:-no}" \
+    INSTALL_MESA="$INSTALL_MESA" \
     DEBIAN_SUITE="$DEBIAN_SUITE" \
     ARMBIAN_RELEASE="$ARMBIAN_RELEASE" \
     /bin/bash /tmp/rootfs_inner.sh
