@@ -1001,12 +1001,14 @@ ln -sf /usr/local/sbin/grow-rootfs.sh "$R/usr/bin/grow-rootfs" 2>/dev/null || \
   { mkdir -p "$R/usr/bin"; ln -sf /usr/local/sbin/grow-rootfs.sh "$R/usr/bin/grow-rootfs"; }
 
 echo "===== 17. 按原厂顺序补装模块 ====="
-# 原厂 TTL（见 docs/技术参考.md 第一节）：rk808 0.71s → hym8563 2.79s → es8316 2.88s
-# → mali 4.89s → ipp 4.97s → vpu 5.73s。本树多数是 =y（跟着 initcall 走），
-# 这里只把"万一配成 =m"的按同序补上，缺一个不影响启动。
+# 原厂 TTL（见 docs/技术参考.md 第一节）的 probe 时刻：
+#   rk808 0.71s → vmac/以太网 2.30s → hym8563 2.79s → es8316 2.88s → mali 4.89s → vpu 5.73s
+# 内建（=y）那批的顺序由内核 initcall 层级和链接顺序决定，DT/用户态都改不了，
+# 这里只负责"配成 =m 的模块按原厂先后加载"，所以顺序严格照上面的时刻排。
 cat > "$SH/rk3188-modorder.sh" <<'EOF'
 #!/bin/sh
-for m in rk808 rtc-hym8563 snd-soc-es8316 lima hantro-vpu dwmac-rk; do
+# 顺序 = 原厂 probe 先后（rk808 供电最早，dwmac-rk 原厂 2.30s 早于 rtc/codec）
+for m in rk808 dwmac-rk rtc-hym8563 snd-soc-es8316 lima hantro-vpu; do
     modprobe "$m" 2>/dev/null && echo "rk3188-modorder: loaded $m" > /dev/kmsg
 done
 exit 0

@@ -740,11 +740,13 @@
 		 * 不用 gpio-hog（hog 依赖 probe 先后，gpiod 获取会自己 EPROBE_DEFER）。 */
 		enable-gpios = <&gpio3 RK_PB2 GPIO_ACTIVE_HIGH>;
 
-		/* 显示档：主包 1920x1080@60（CEA-861 VIC 16）/ 备包 1280x720@60（VIC 4）。
+		/* 显示档：这份文件（主 dtb）= 1920x1080@60（CEA-861 VIC 16）。
+		 * 720p 档（VIC 4）由 CI 在本文件的副本上改数值生成，两档各出一个 boot.img。
 		 * dclk 由 GPLL 整数分频得到，不留小数：1080p 要 148.5MHz = 891 ÷ 6
 		 * （594 ÷ 4 也能整除，实机 clk 框架选的是 891/6，clk_summary 读回
 		 * dclk_lcdc0 = 148500000）；720p 要 74.25MHz = 891 ÷ 12。
-		 * 原厂 5.519s 定的就是 1080p60 这一档，用户实测电视支持。
+		 * 原厂 TTL 1.03s 打的是 dclk_lcdc0 = 74250000，即原厂跑 720p60；
+		 * 1080p60 是本树默认的更清晰档，两档都编进包，刷哪个由用户决定。
 		 * 数值与下面 panel-timing 严格一致：
 		 *   htotal = hactive + 前肩 + 同步 + 后肩 → 1080p 2200 / 720p 1650
 		 *   vtotal = vactive + 前肩 + 同步 + 后肩 → 1080p 1125 / 720p  750 */

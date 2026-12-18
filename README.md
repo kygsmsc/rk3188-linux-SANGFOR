@@ -4,9 +4,12 @@
 HDMI（MS7210 做 RGB→TMDS）/ 模拟音频（ES8316）/ 三个按键（burn、reset、power）/
 RK808-B 电源管理 / FE2.1 USB Hub。无 WiFi 芯片。
 
-产物是一个 zip：`boot.img`（纯内核 + dtb，无 ramdisk）、`rootfs.img`（Ubuntu 或 Debian armhf，默认 1G ext4）、
-板级 `rk3188-adesk-std-200h-s.dtb`（单独一份，便于核对/替换），外加 `parameter.txt` 与 `构建说明.txt`。
-用 `parameter.txt` 交给 loader，按分区刷入即可。
+产物是一个 zip：`boot.img`（纯内核 + dtb，无 ramdisk，显示 1920×1080@60）、
+`boot-720p.img`（同一份内核，显示 1280×720@60，原厂实测就是这一档）、
+`rootfs.img`（Ubuntu 或 Debian armhf，默认 1G ext4）、
+两份板级 dtb（`dtb-1080p.dtb` / `dtb-720p.dtb`，便于核对或单换设备树），
+外加 `parameter.txt` 与 `构建说明.txt`。
+用 `parameter.txt` 交给 loader，按分区刷入即可；两个 boot 文件二选一，`rootfs.img` 两档通用。
 
 ## 目录
 
@@ -201,7 +204,12 @@ Actions → `rk3188-linux` → Run workflow，选发行版（默认两个都出�
 rootfs 默认 1G，占用超 85% 会提示、超 95% 会失败，遇到就调 `rootfs_size`。
 
 下载 `rk3188-linux-<发行版>-<版本>-<档位>-<策略>.zip`，zip 里是
-`boot.img` + `rootfs.img` + `rk3188-adesk-std-200h-s.dtb` + `parameter*.txt` + `构建说明.txt`。
+`boot.img`（1080p60）+ `boot-720p.img`（720p60）+ `rootfs.img`
++ `dtb-1080p.dtb` / `dtb-720p.dtb` + `parameter*.txt` + `构建说明.txt`。
+
+两档显示只差一个文件：内核是同一份，编一次，只是后面拼的设备树不同。
+想跑原厂那档 720p60 就刷 `boot-720p.img`，想要更清晰就刷 `boot.img`；
+`rootfs.img` 完全通用，换档不用重刷系统。
 
 两套对照的最省事打法：同样的 mali400/hantro/hdmi_stable，只改 `cpu_governor` 跑两次，
 产物文件名自带 `-performance` / `-powersave`，刷完 `cat /etc/rk3188-build` 可核对（这一行带 distro 与内核版本）。
@@ -225,7 +233,7 @@ Releases 的说明正文就是包内那份 `构建说明.txt` 再加 `sha256 / �
 ## 刷写
 
 1. 进 loader 模式（按住 reset 上电，或短接），用 `RKDevTool` / `upgrade_tool`；
-2. `boot.img` → boot 分区（0x00008000@0x00002000）；
+2. `boot.img` 或 `boot-720p.img` → boot 分区（0x00008000@0x00002000），二选一；
 3. `rootfs.img` → rootfs 分区（从 24MB 起，`blkdevparts=mmcblk1:-@24M(rootfs)`）；
    `rootfs.img` 只有 1G，而分区是"从 24MB 起到盘尾"（约 3.9G）：文件系统先按镜像大小用，
    想把剩余空间吃下来，刷完在板上跑一次 `grow-rootfs`（`resize2fs` 在线扩，不进启动路径）。

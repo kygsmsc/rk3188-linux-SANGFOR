@@ -1,4 +1,4 @@
-规范版 v15
+规范版 v16
 kernel 6.12.117（页面可改）/ Ubuntu Base 22.04.5 或 Debian bookworm armhf
 v6: boot.img 头部校验改 8 字段
 v7: rootfs label 自检改 e2label + debugfs 关键文件检查
@@ -82,3 +82,23 @@ v15: Debian 侧两项改动。
           （原 44MB），/usr/share/i18n/locales 只留中英文源与 include 骨架、
           charmaps 整目录删除（原 17MB），另清 /usr/share/doc/*/html 与 examples。
        合计约省 90MB rootfs 占用。
+2026-12-19
+v16: 四项改动，内核与发行版逻辑一行未动。
+     · `git clone rockchip-mkbootimg` 补三次退避重试（GitHub runner 出口瞬断时
+       `Failed to connect to github.com port 443 after 48 ms` 会直接判红；checkout
+       动作自带重试，这条裸 clone 没有），三次都失败才报明确错。
+     · 一次编译出两档显示：板级 DTS 生成 720p 副本（1280x720@60 / 74.25MHz /
+       htotal 1650 / vtotal 750，逐行 110/40/220 与 5/5/20），编出两个 dtb，
+       内核只编一遍，拼出 `boot.img`（1080p60）与 `boot-720p.img`（720p60）。
+       两个 dtb 都进包（dtb-1080p.dtb / dtb-720p.dtb），rootfs 两档通用；
+       720p dtb 带数值断言，改写命中次数不对或残留 148.5MHz 直接失败。
+     · `=y` 驱动的 probe 顺序不可调（initcall 层级 + 链接顺序决定，DT 改不了），
+       文档写清原因；可调的 `=m` 那批按原厂时刻重排：
+       rk808(0.71) → dwmac-rk(2.30) → rtc-hym8563(2.79) → snd-soc-es8316(2.88)
+       → lima(4.89) → hantro-vpu(5.73)，此前 dwmac-rk 排在最后。
+     · 复查两项历史疑点并给出取证结论（不改代码）：
+       MAC —— 原厂 IDB 全零，驱动走 `eth_mac_from_RANDOM` 每次开机随机，
+       不存在可对齐的固定值；本树的固定本地管理地址是替代品，不是编造。
+       GPU —— 原厂五档只有频率有日志证据，电压表在板级 board file（编进 zImage），
+       mali.ko 里没有数值；且 GPU 挂 GPLL、与 dclk_lcdc0 共用，配 OPP/改分频
+       会把 GPLL 带偏导致显示掉。故保持单频，理由写进 docs/技术参考.md。
