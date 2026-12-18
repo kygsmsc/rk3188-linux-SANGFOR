@@ -38,7 +38,7 @@ diff -ruN a/drivers/video/ms7210/Makefile b/drivers/video/ms7210/Makefile
 diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 --- a/drivers/video/ms7210/ms7210.c	1970-01-01 07:30:00.000000000 +0730
 +++ b/drivers/video/ms7210/ms7210.c	2026-12-16 16:45:00.000000000 +0800
-@@ -0,0 +1,2161 @@
+@@ -0,0 +1,2121 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * MacroSilicon MS7210 数字 RGB/YUV -> HDMI 发送芯片：只做 I2C 配置的板级驱动
@@ -303,7 +303,7 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +	struct delayed_work bringup_work;
 +	struct delayed_work swing_work;	/* 输出稳住 15.7s 后抬 TMDS 幅度（原厂 15.720s） */
 +	struct delayed_work paint_work;	/* 点亮后 5s 画一次开机画面 */
-+	struct delayed_work health_work;	/* 点亮后 3s 显示自检：读数异常才自愈 */
++	struct delayed_work health_work;	/* 点亮后 20s 显示自检：读数异常才自愈 */
 +};
 +
 +static const struct regmap_config ms7210_regmap_config = {
@@ -971,29 +971,6 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +		waited += step_ms;
 +	}
 +	return -1;
-+}
-+
-+/*
-+ * 判稳的"连续采样"版本（v3 新增）。
-+ *
-+ * 为什么不能只采一个点：同一台机器 5 次冷启动的实测差异全在这一处——
-+ *   ① 二遍 program 后单点读到 not-stable，屏全黑，直到 20s 自检重新拉一遍才亮；
-+ *   ② 单点读到 stable，但 TMDS 只是勉强锁住，屏一直在闪、隔几秒黑一次。
-+ * 单点采样把"刚好落在 PHY 边界状态"当成结论，所以改成隔 gap_ms 采 count 次，
-+ * 二分之一以上为 stable 才算稳，边界状态会被判成不稳，交给下一轮重来。
-+ */
-+static int ms7210_cts_settle(struct ms7210 *ms, unsigned int count,
-+			     unsigned int gap_ms)
-+{
-+	unsigned int i, good = 0;
-+
-+	for (i = 0; i < count; i++) {
-+		if (ms7210_hdmi_tx_shell_timing_stable(ms))
-+			good++;
-+		if (i + 1 < count)
-+			msleep(gap_ms);
-+	}
-+	return good * 2 > count;
 +}
 +
 +static void ms7210_hdmi_tx_hdcp_enable(struct ms7210 *ms, bool enable)
@@ -1721,14 +1698,14 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 + * 点亮显示通路，顺序照原厂：power_on（GPIO3_B2 复位脉冲）
 + * → 板级脚 44(vga_ctl)/96 拉低 → program（I2C 配 DVIN 与 TMDS）。
 + * 之后照原厂时间线排三个动作：15.7s 抬 TMDS 幅度（原厂 15.720s）、
-+ * 5s 画一次开机画面、3s 做一次显示自检（原厂是 20s，见 v3 说明）。
++ * 5s 画一次开机画面、20s 做一次显示自检。
 + */
 +static void ms7210_bringup_work(struct work_struct *work)
 +{
 +	struct ms7210 *ms = container_of(to_delayed_work(work),
 +					 struct ms7210, bringup_work);
 +	struct device *dev = &ms->i2c->dev;
-+	int stable_ms, attempt, locked = 0;
++	int stable_ms;
 +
 +	dev_info(dev, "ms7210: display pipeline up (power_on -> board pins -> program)\n");
 +	ms7210_power_on(ms);
@@ -1737,39 +1714,27 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +
 +	/*
 +	 * 判稳：CTS stable 的上升沿才做第二遍 program（原厂轮询线程的语义）。
-+	 *
-+	 * v3 改动：原来只做一轮——等不到上升沿就断电重来一次，二遍 program 后
-+	 * 只采一个点就下结论。实机 5 次冷启动里 3 次显示异常，全都出在这两处：
-+	 *   第 2 次：二遍后单点读成 not-stable，屏黑到 20s 自检重新拉一遍才亮；
-+	 *   第 3 次：单点读成 stable，但只是勉强锁住，屏闪、隔几秒黑一次。
-+	 * 现在改成最多 4 轮循环：每轮等上升沿（2s）→ 二遍 program → 连续采 3 次
-+	 * （隔 50ms）判稳；一轮判稳就收工，四轮都不稳就按现状 program 一次并打印。
++	 * 2s 内没等到上升沿，就把 PHY 断电重来一次再等 2s；仍然没有，
++	 * 最后无条件再拉一遍 program —— 屏亮不亮取决于输入时钟，
++	 * 但至少不会像早期那样"没人再动它、屏永远黑"。
 +	 */
-+	for (attempt = 1; attempt <= 4; attempt++) {
-+		stable_ms = ms7210_wait_cts_stable(ms, 50, 2000);
-+		if (stable_ms < 0) {
-+			dev_warn(dev, "ms7210: attempt %d: TX CTS not stable in 2000ms, power-cycle PHY\n",
-+				 attempt);
-+			ms7210_hdmi_tx_phy_power_enable(ms, false);
-+			msleep(30);
-+			ms7210_program(ms);
-+			stable_ms = ms7210_wait_cts_stable(ms, 50, 1500);
-+			if (stable_ms < 0)
-+				continue;
-+		}
-+
-+		dev_info(dev, "ms7210: attempt %d: TX CTS stable after %dms, program once more\n",
-+			 attempt, stable_ms);
++	stable_ms = ms7210_wait_cts_stable(ms, 50, 2000);
++	if (stable_ms < 0) {
++		dev_warn(dev, "ms7210: TX CTS not stable in 2000ms, power-cycle PHY, reprogram\n");
++		ms7210_hdmi_tx_phy_power_enable(ms, false);
++		msleep(30);
 +		ms7210_program(ms);
-+		locked = ms7210_cts_settle(ms, 3, 50);
-+		dev_info(dev, "ms7210: attempt %d: TX CTS after second program=%s\n",
-+			 attempt, locked ? "stable" : "not-stable");
-+		if (locked)
-+			break;
++		stable_ms = ms7210_wait_cts_stable(ms, 50, 2000);
 +	}
-+
-+	if (!locked) {
-+		dev_err(dev, "ms7210: TX CTS still not stable after 4 attempts, program as-is\n");
++	if (stable_ms >= 0) {
++		dev_info(dev, "ms7210: TX CTS stable after %dms, program once more\n",
++			 stable_ms);
++		ms7210_program(ms);
++		msleep(50);
++		dev_info(dev, "ms7210: TX CTS after second program=%s\n",
++			 ms7210_hdmi_tx_shell_timing_stable(ms) ? "stable" : "not-stable");
++	} else {
++		dev_err(dev, "ms7210: TX CTS never stable, program as-is and give up waiting\n");
 +		ms7210_program(ms);
 +	}
 +
@@ -1783,13 +1748,7 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +#else
 +	schedule_delayed_work(&ms->paint_work, msecs_to_jiffies(5000));
 +#endif
-+	/*
-+	 * 自检从 20s 提前到 3s：20s 那一版在"二遍 program 判不稳"的冷启动里，
-+	 * 屏要黑到 29s 才被拉回来（实测）。3s 时判一次，遇上不稳立刻重来，
-+	 * 用户看到的是"黑一两秒"，不是"黑二十秒"。
-+	 * 只在读数异常时写寄存器，正常时不写，所以不会引入周期性的黑屏。
-+	 */
-+	schedule_delayed_work(&ms->health_work, msecs_to_jiffies(3000));
++	schedule_delayed_work(&ms->health_work, msecs_to_jiffies(20000));
 +}
 +
 +/* VOP0 寄存器（TRM 22.5：窗口起点、行跨度、窗口尺寸、输出格式） */
@@ -1974,7 +1933,7 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +}
 +
 +/*
-+ * 显示自检（点亮后 3s）：读一次芯片状态，确认 DVIN 量到了行总与行有效。
++ * 显示自检（点亮后 20s）：读一次芯片状态，确认 DVIN 量到了行总与行有效。
 + * 读数健康就只打一行、一个寄存器都不写；
 + * 异常时按两级阶梯拉回：① 原样再 program 一次；② 0x1281 写原厂整字节 0x15。
 + * 两级都失败会明确打出来，提示去查 VOP/色域而不是继续在这两处打转。
@@ -1998,7 +1957,8 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +		msleep(30);
 +		ms7210_program(ms);
 +		dev_info(dev, "ms7210: selfcheck TX CTS after recovery=%s\n",
-+			 ms7210_cts_settle(ms, 3, 50) ? "stable" : "not-stable");
++			 ms7210_wait_cts_stable(ms, 50, 1000) >= 0 ? "stable" :
++			 "not-stable");
 +	}
 +
 +	ms7210_read(ms, 0x0003, &r3);
