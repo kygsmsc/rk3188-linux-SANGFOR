@@ -1546,9 +1546,11 @@ jobs:
         awk 'BEGIN{h=0;b=0} /INIT_DELAYED_WORK\(&ms->health_work/{h=NR} /schedule_delayed_work\(&ms->bringup_work/{b=NR} END{exit !(h&&b&&h<b)}' drivers/video/ms7210/ms7210.c \
           || { echo "❌ health_work 没在 bringup 排队之前 INIT（先排队后初始化会踩未初始化内存）"; exit 1; }
         # 点亮时间线：bringup(disp_delay_ms) → swing(对齐原厂 uptime 15.720s)
-        # → paint 5s → health 20s
+        # → paint 5s → health 3s
+        # health 从 20s 提前到 3s：20s 那一版在"二遍 program 判不稳"的冷启动里，
+        # 屏要黑到 29s 才被拉回来（实机实测）；3s 判一次，黑了立刻就救。
         for s in 'msecs_to_jiffies(disp_delay_ms)' 'msecs_to_jiffies(ms7210_ms_to_swing())' \
-                 'msecs_to_jiffies(5000)' 'msecs_to_jiffies(20000)'; do
+                 'msecs_to_jiffies(5000)' 'msecs_to_jiffies(3000)'; do
           grep -qF "$s" drivers/video/ms7210/ms7210.c || { echo "❌ 缺时间线 [$s]"; exit 1; }
         done
         # 判稳必须是有界轮询（等 CTS stable 上升沿），不能退回"固定采一两个点"：
@@ -1641,11 +1643,11 @@ jobs:
         grep -qF 'keep_bootcon' "$GITHUB_WORKSPACE/flash/parameter.txt" \
           || { echo "❌ 主参数没有 keep_bootcon（printk 被抱死时就没备份通道了）"; exit 1; }
         echo "  ✅ 蓝灯极性=ACTIVE_HIGH + 线电平日志 + 裸 UART 心跳 + keep_bootcon"
-        # 20s 显示自检 + 两级自愈；心跳默认关；led 日志不再被 tr 顶掉。
+        # 3s 显示自检 + 两级自愈；心跳默认关；led 日志不再被 tr 顶掉。
         grep -qF 'ms7210_health_work' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 没有 20s 显示自检"; exit 1; }
-        grep -qF 'schedule_delayed_work(&ms->health_work, msecs_to_jiffies(20000));' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 自检没排在 bringup 后 20s"; exit 1; }
+          || { echo "❌ 没有显示自检"; exit 1; }
+        grep -qF 'schedule_delayed_work(&ms->health_work, msecs_to_jiffies(3000));' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 自检没排在 bringup 后 3s"; exit 1; }
         grep -qF 'ms7210_write(ms, 0x1281, 0x15)' drivers/video/ms7210/ms7210.c \
           || { echo "❌ 第 2 级自愈（1281=0x15）没在"; exit 1; }
         grep -qF 'if (ok)' drivers/video/ms7210/ms7210.c \
@@ -1658,7 +1660,7 @@ jobs:
           || { echo "❌ led-status 的 ln 又用了裸 tr（会被同名函数顶掉，当初就坏在这）"; exit 1; }
         grep -qF 'trig_val' "$GITHUB_WORKSPACE/rootfs/rootfs_inner.sh" \
           || { echo "❌ 读 trigger 的函数没改名 trig_val"; exit 1; }
-        echo "  ✅ 20s 显示自检+两级自愈 / 心跳默认关 / led 日志修 tr 冲突"
+        echo "  ✅ 3s 显示自检+两级自愈 / 心跳默认关 / led 日志修 tr 冲突"
 
         # ========================================================
         # 四项改造的守卫（每项都卡"实现方式"，不只看有没有")
