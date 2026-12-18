@@ -7,13 +7,18 @@ Ubuntu 22.04 系统：内核 **6.12.116 armhf** + Ubuntu Base 22.04 armhf，
 **设计原则**：板级差异全部落在 **DTS**，需要驱动配合的落在 **`kernel/patches/`**，
 rootfs 里不放任何硬件相关脚本。
 
-> **本包 = 归档基线 + 两个图形开关（`mali400` / `hantro`）**
+> **本包 = 归档基线 + 三个开关（`mali400` / `hantro` / `hdmi_stable`）**
 >
 > 基线是 `性能收口-稳定增强-验收归档.zip` 那一套（eMMC 中断已真正绑到 CPU2）。
-> 两个开关**都关**时，编出来的 `boot.img` / `rootfs.img` 与基线包一致：
-> 内核配置、DTS、三份 parameter、rootfs 内容都不变 —— 开关是"只加不减"的
-> 增量注入（内核配置只替换那一行 `is not set`、`&gpu` 只追加到内核树里的
-> DTS 副本、Mesa 只在 chroot 里按开关装）。构建期有双向断言，跑完看日志即可。
+> 三个开关**全关**时，编出来的 `boot.img` / `rootfs.img` 与基线包一致：
+> 内核配置、DTS、三份 parameter、rootfs 内容、ms7210 驱动都不变 —— 开关是
+> "只加不减"的增量注入（内核配置只替换那一行 `is not set`、`&gpu` 只追加到
+> 内核树里的 DTS 副本、Mesa 只在 chroot 里按开关装、ms7210 的时序修复是
+> 编号 0007 的独立补丁，关掉就根本不打）。构建期有双向断言，跑完看日志即可。
+>
+> `hdmi_stable` 这条是 **2026-12-18** 新加的：v2 那个包（b32）5 次冷启动全部
+> 进了 login，但 HDMI 有 2/5 次不对（一次黑屏 20s，一次每 5s 黑一下），
+> 定位在 MS7210 的 CTS 判稳时机上，详见 `docs/版本记录-归档开关版.md` 的 v3 段。
 
 ---
 
@@ -26,7 +31,7 @@ rootfs 里不放任何硬件相关脚本。
 ├── kernel/
 │   ├── configs/rk3188_defconfig  内核配置（HZ=250 + PREEMPT、SMP 四核、governor=performance、CMA 64M …）
 │   ├── dts/rk3188-adesk-std.dts  板级 DTS（唯一真源）
-│   └── patches/                  三个补丁（一驱动一份）
+│   └── patches/                  三个主补丁（一驱动一份）+ 0007 ms7210 时序修复（hdmi_stable 控制）
 ├── rootfs/
 │   ├── common.sh                 下载 Ubuntu Base → chroot → 审计
 │   └── rootfs_inner.sh           chroot 内脚本（用户、服务、zram、中断亲和、瘦身）
@@ -42,19 +47,20 @@ rootfs 里不放任何硬件相关脚本。
     ├── 移植总纲.md               原厂取证、上电时序、各硬件方案、构建与刷机
     ├── 验收与问题.md             逐项验收命令 + 已知问题与结论
     ├── 版本记录-归档开关版.md     这一支的版本台账（v1 起）
-    ├── 试验-图形与硬解.md         两个开关的用法、验收与回退
+    ├── 试验-图形与硬解.md         三个开关的用法、验收与回退
     └── 参考/                     PCB 标注图、RK808 引脚参考图
 ```
 
 ---
 
-## 三个补丁
+## 三个主补丁（+ 可选的 0007）
 
 | 文件 | 内容 |
 |---|---|
 | `0001-board-platform.patch` | 板级平台：① RTL8201F 的 RMII 主从 + rx 相位（probe 写一次、up 按需补写，不做 BMCR 复位）；② rk8xx 注册真正的 `POWER_OFF`（`DEV_OFF`）+ 冷启动门禁（RK808 RTC 域 `0x13` 写标记）；③ dwc2 host 初始化按 DT 延时，规避 FE2.1 hub 上电抖动 |
 | `0002-audio-es8316-i2s.patch` | 音频：① ES8316 板级支持（HPMIX DAC、DT 默认音量、MCLK 倍数退档、掉电后按 regmap 缓存补回音量）；② rockchip I2S 预热 `sclk_i2s0` + 同一套 MCLK 退档 |
 | `0003-hdmi-ms7210-optional.patch` | `drivers/video/ms7210/`：MS7210 只做 I2C 配置，DRM 侧走主线 VOP + `rockchip_rgb` + `panel-dpi`，1920x1080@60 |
+| `0007-hdmi-tx-stability.patch` | MS7210 输出稳定性：CTS 连续两次判稳 + 第二遍 program 掉锁当场补救 + 点亮后 60s TX 状态监视。**只在 `hdmi_stable=yes` 时打**，关掉则 `ms7210.c` 与归档基线逐字节一致 |
 
 ---
 
