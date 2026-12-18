@@ -1,4 +1,5 @@
-规范版 v5
+规范版 v6
 kernel 6.12.117 / Ubuntu Base 22.04.5 armhf
-修正 dtb 编译目标：make rockchip/<dtb>（相对 arch/arm/boot/dts 的短路径）
+修正 boot.img 头部校验：v0 头是 magic[8] + 8 个 u32（up v5 包里仍是 7 字段写法，会 ValueError）
+校验脚本用合成 boot.img 正反两例实测通过
 2026-12-18
