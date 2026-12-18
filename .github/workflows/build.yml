@@ -250,8 +250,12 @@ jobs:
           set -euo pipefail
           cd "linux-${KERNEL_VER}"
           make ARCH="${ARCH}" CROSS_COMPILE="${CROSS_COMPILE}" -j"$(nproc)" zImage modules
+          # 关键：dtb 目标要写「相对 arch/arm/boot/dts 的短路径」。
+          # 顶层 Makefile 的规则是 $(MAKE) $(build)=arch/arm/boot/dts arch/arm/boot/dts/$@，
+          # 传全路径会被再拼一次前缀，报 No rule to make target
+          # 'arch/arm/boot/dts/arch/arm/boot/dts/rockchip/xxx.dtb'。
           make ARCH="${ARCH}" CROSS_COMPILE="${CROSS_COMPILE}" \
-               arch/arm/boot/dts/rockchip/${BOARD_DTB}
+               rockchip/${BOARD_DTB}
 
           ls -l arch/arm/boot/zImage
           ls -l arch/arm/boot/dts/rockchip/${BOARD_DTB}
