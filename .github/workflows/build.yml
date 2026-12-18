@@ -305,13 +305,19 @@ jobs:
           # ANDROID! 魔数 + 与 zImage-dtb 的尺寸关系，防止打出一个空壳
           head -c 8 out/boot.img | grep -q "ANDROID!" || { echo "❌ boot.img 魔数不对"; exit 1; }
           python3 - <<'PY'
-          import os,struct
+          import struct
           b=open("out/boot.img","rb").read()
-          print("boot.img:",len(b),"字节")
-          ksize,addr,rsize,raddr,saddr,tags,page=struct.unpack("<8I", b[8:40])
-          print(f"kernel={ksize} ramdisk={rsize} page={page}")
-          assert rsize==0, "boot.img 里不该有 ramdisk"
-          assert page in (2048,4096,8192,16384), "page size 异常"
+          ksz=open("/tmp/zImage-dtb","rb").read()
+          # 老式 Android boot image v0 头：magic[8] 之后是 8 个 32 位字段
+          # kernel_size, kernel_addr, ramdisk_size, ramdisk_addr,
+          # second_size, second_addr, tags_addr, page_size
+          (ksize,kaddr,rsize,raddr,ssize,saddr,tags,page)=struct.unpack("<8I", b[8:40])
+          print(f"boot.img={len(b)} 字节  kernel={ksize} ramdisk={rsize} second={ssize} page={page}")
+          assert b[0:8]==b"ANDROID!", "魔数不是 ANDROID!"
+          assert rsize==0, "boot.img 里不该有 ramdisk（本方案纯内核 + dtb）"
+          assert page in (2048,4096,8192,16384), f"page size 异常: {page}"
+          assert ksize==len(ksz), f"kernel 字段 {ksize} 与 zImage-dtb {len(ksz)} 不一致"
+          print("✅ boot.img 结构校验通过")
           PY
 
       - name: 建 rootfs.img（build_rootfs.sh：common.sh + rootfs_inner.sh）
