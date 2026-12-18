@@ -25,7 +25,7 @@ name: rk3188-linux
 #   distros          both / ubuntu / debian —— both 时两个 job 并行，各出各的包
 #   ubuntu_version   22.04.5 / 24.04.5，或只写 22.04（自动取该系列最新点版本）
 #   debian_suite     bookworm(12) / trixie(13)
-#   debian_snapshot  LXC 快照目录名；留空走固定表 —— 钉死版本，不用"最新"
+#   debian_snapshot  LXC 快照目录名；留空 = 自动取镜像源上最新日期
 #   kernel_ver       kernel.org 正式版号，如 6.12.117 / 6.6.30
 #   *_mirror         apt 源（Ubuntu armhf 必须用 *-ports 类源）
 #   root_password    root 密码（默认 root123）
@@ -60,7 +60,7 @@ on:
         default: "bookworm"
         options: ["bookworm", "trixie"]
       debian_snapshot:
-        description: "Debian LXC 快照目录名；留空走固定表，latest=取最新（不推荐）"
+        description: "Debian LXC 快照；留空=自动取最新日期，也可填 20261217_05:34 钉死"
         type: string
         default: ""
       kernel_ver:
@@ -253,21 +253,16 @@ jobs:
             [ -n "${{ inputs.debian_mirror }}" ] || { echo "❌ debian_mirror 是空的"; exit 1; }
           fi
 
-          # Debian 快照：留空走固定表（钉死版本），其余必须是 YYYYMMDD_HH:MM 或 latest
-          SNAP=""
+          # Debian 快照：留空 = 自动取镜像源上最新日期；也可填 YYYYMMDD_HH:MM 钉死
           if [ "${{ matrix.distro }}" = "debian" ]; then
             SNAP="${{ inputs.debian_snapshot }}"
             if [ -z "$SNAP" ]; then
-              case "${{ matrix.codename }}" in
-                bookworm) SNAP="20261217_05:34" ;;
-                trixie)   SNAP="20261217_05:41" ;;
-                *)        echo "❌ ${{ matrix.codename }} 没有固定快照，请在 debian_snapshot 里填一个"; exit 1 ;;
-              esac
-              echo "debian_snapshot 留空 → 固定表 ${{ matrix.codename }} = <${SNAP}>"
+              SNAP="latest"
+              echo "debian_snapshot 留空 → 自动取最新快照"
             fi
             if ! echo "$SNAP" | grep -qE "^[0-9]{8}_[0-9]{2}:[0-9]{2}$"; then
               [ "$SNAP" = "latest" ] || {
-                echo "❌ debian_snapshot 格式不对：<$SNAP>（要 20261217_05:34 或 latest）"; exit 1;
+                echo "❌ debian_snapshot 格式不对：<$SNAP>（要 20261217_05:34，或留空/latest 取最新）"; exit 1;
               }
             fi
             echo "snapshot    = $SNAP"
@@ -292,7 +287,7 @@ jobs:
           ubuntu 源    = ${{ inputs.ubuntu_mirror }}
           ubuntu 备用  = ${{ inputs.ubuntu_mirror_fallback }}
           debian 源    = ${{ inputs.debian_mirror }}
-          debian 快照  = ${{ inputs.debian_snapshot }}
+          debian 快照  = ${{ inputs.debian_snapshot || '自动(取最新)' }}
           mali400      = ${{ inputs.mali400 }}
           hantro       = ${{ inputs.hantro }}
           hdmi_stable  = ${{ inputs.hdmi_stable }}
@@ -572,13 +567,10 @@ jobs:
             *)         CAP="${{ inputs.cpu_max_mhz }}" ;;
           esac
 
-          # Debian 快照：留空走固定表（钉死版本，不用"最新"）
+          # Debian 快照：留空 = 自动取最新，具体值由 build_rootfs.sh 解析并打印
           SNAP="${{ inputs.debian_snapshot }}"
           if [ -z "$SNAP" ]; then
-            case "${{ matrix.codename }}" in
-              bookworm) SNAP="20261217_05:34" ;;
-              trixie)   SNAP="20261217_05:41" ;;
-            esac
+            SNAP="latest"
           fi
 
           ROOTFS_IMG=out/rootfs.img \
