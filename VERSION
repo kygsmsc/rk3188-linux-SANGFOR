@@ -1,5 +1,6 @@
-规范版 v3
+规范版 v4
 kernel 6.12.117 / Ubuntu Base 22.04.5 armhf
-新增第五个编译开关 cpu_governor（performance/ondemand/powersave）
-同一份内核出性能版与省电版；包名 rk3188-linux-<档位>-<策略>.zip
+修正 v3 的两处配置断言：去掉 6.12 不存在的 OF_PARTITION；hantro 改为 HANTRO=m + ROCKCHIP=y
+新增 hantro-vpu.ko 编译与入盘双重校验
+五个编译开关：mali400 / hantro / hdmi_stable / cpu_max_mhz / cpu_governor
 2026-12-18

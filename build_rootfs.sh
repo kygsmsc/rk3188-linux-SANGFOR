@@ -22,6 +22,7 @@ ARCH="${ARCH:-arm}"
 RUN_ID="${RUN_ID:-local}"
 KERNEL_VER="${KERNEL_VER:-unknown}"
 GOVERNOR="${GOVERNOR:-performance}"
+HANTRO_MOD="${HANTRO_MOD:-no}"
 
 log "开始构建 rootfs.img"
 log "hostname=${TARGET_HOSTNAME} ubuntu=${UBUNTU_VERSION}/${UBUNTU_ARCH} mesa=${INSTALL_MESA} cpu_max=${CPU_MAX_MHZ:-full} governor=${GOVERNOR}"
@@ -50,6 +51,12 @@ if [ -n "$KERNEL_DIR" ] && [ -d "$KERNEL_DIR" ]; then
   log "装内核模块到 $MNT/lib/modules"
   ( cd "$KERNEL_DIR" && $SUDO make INSTALL_MOD_PATH="$MNT" ARCH="$ARCH" modules_install )
   ls "$MNT"/lib/modules/*/ >/dev/null 2>&1 || die "模块没装进 rootfs"
+  # 硬解是 =m：模块必须在盘里，否则板上看不到 /dev/video*
+  if [ "$HANTRO_MOD" = "yes" ]; then
+    $SUDO find "$MNT/lib/modules" -name 'hantro-vpu.ko*' | grep -q . \
+      || die "hantro-vpu.ko 没进 rootfs（hantro 开关开了但模块缺失）"
+    log "hantro-vpu.ko 已进盘"
+  fi
 else
   log "⚠️ 未给 KERNEL_DIR，跳过 modules_install"
 fi

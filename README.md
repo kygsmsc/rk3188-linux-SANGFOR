@@ -33,7 +33,7 @@ docs/性能与内存优化.md        每一项调优的取值、理由、怎么�
 | 开关 | 默认 | 作用 | 实现方式 |
 |---|---|---|---|
 | `mali400` | 开 | Mali-400 GPU（lima） | `CONFIG_DRM_LIMA` + DTS `&gpu` |
-| `hantro` | 开 | H.264 硬解（vpu） | `CONFIG_VIDEO_HANTRO` + `_ROCKCHIP` 两个都 =y |
+| `hantro` | 开 | H.264 硬解（vpu） | `CONFIG_VIDEO_HANTRO=m` + `_ROCKCHIP=y`，模块 `hantro-vpu.ko` 烘进 rootfs 并开机加载 |
 | `hdmi_stable` | 开 | ms7210 显示稳定性（CTS 判稳 + 四轮重试） | 是否打 `0004` 补丁 |
 | `cpu_max_mhz` | `full` | CPU 最高档：full / 1608 / 1416 / 1200 / 1008 | 板级 DTS 里 `/delete-node/` 删 OPP 高档 |
 | `cpu_governor` | `performance` | 调频策略：performance（性能版）/ ondemand（折中）/ powersave（省电版） | rootfs 写 `/etc/cpu-governor.conf` + `cpu-governor.service` |
@@ -51,7 +51,8 @@ cpufreq-dt 就不会选它，`vdd_arm` 也不会走到对应电压，重启后�
 
 1. **`root=/dev/mmcblk1p1`**，不是教程的 `mmcblk0p1`。本机 eMMC 挂在 dw-mci 上，
    主线只枚举出 `mmcblk1`（另有 boot0/boot1），写 `mmcblk0p1` 会 `unknown-block(0,0)`。
-2. **必须显式打开 `CONFIG_PARTITION_ADVANCED` + `CONFIG_CMDLINE_PARTITION`**。
+2. **必须显式打开 `CONFIG_PARTITION_ADVANCED` + `CONFIG_CMDLINE_PARTITION`**（6.12 已没有
+   旧教程里那个 `CONFIG_OF_PARTITION`，写它会当场判失败）。
    教程那版 `config-5.10.27-rk3188` 里只有老符号 `BLK_CMDLINE_PARSER=y`，
    6.12 改名了，`olddefconfig` 不会迁移；漏了就解析不到 `blkdevparts` 的分区表。
 3. **硬解必须 `VIDEO_HANTRO=y` 且 `VIDEO_HANTRO_ROCKCHIP=y`**。6.12 里前者是 tristate、
