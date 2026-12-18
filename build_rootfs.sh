@@ -1,25 +1,74 @@
 #!/bin/bash
-# ============================================================
-# build_rootfs.sh —— 纯净根文件系统构建入口
+# =============================================================================
+# build_rootfs.sh — rootfs.img 构建入口（在 CI 里由 build.yml 调用）
 #
-# 真正的逻辑都在 rootfs/common.sh 里，这里只负责：
-#   1. 定 SCRIPT_DIR（这样从任何目录调用都能找到 rootfs/）
-#   2. 决定 MODE
-#   3. source common.sh 并调用 main
+# 分层与原 common.sh 一致：
+#   common.sh        下载/校验、建镜像、挂载、发货前审计
+#   rootfs_inner.sh  chroot 内的全部配置
+#   build_rootfs.sh  串起来，并负责装内核模块、写构建戳、卸载、fsck
 #
-# MODE 决定产物目录名（见 common.sh 第 72 行）：
-#   ttl -> pure_rootfs/       老 TTL 刷机包用
-#   usb -> usb_pure_rootfs/   GitHub Actions 用这个
-#
-# ⚠️ 不要把 MODE 写死成 ttl。
-#    build.yml 的步骤 5 会 `export MODE=usb`，步骤 7 去 usb_pure_rootfs/
-#    打 rootfs.img。写死 ttl 会让产物跑到 pure_rootfs/，步骤 7 找不到。
-#    这里用 ${MODE:-ttl}：外部给了就听外部的，没给才退回 ttl。
-# ============================================================
+# 用法（本地也能跑，只要 loop 挂载可用）：
+#   ROOTFS_IMG=out/rootfs.img KERNEL_DIR=linux-6.12.117 ARCH=arm \
+#   INSTALL_MESA=yes CPU_MAX_MHZ=1416 bash build_rootfs.sh
+# =============================================================================
 set -euo pipefail
+cd "$(dirname "$0")"
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-export MODE="${MODE:-ttl}"
+# shellcheck source=rootfs/common.sh
+. ./rootfs/common.sh
 
-source "$SCRIPT_DIR/rootfs/common.sh"
-main
+KERNEL_DIR="${KERNEL_DIR:-}"
+ARCH="${ARCH:-arm}"
+RUN_ID="${RUN_ID:-local}"
+KERNEL_VER="${KERNEL_VER:-unknown}"
+GOVERNOR="${GOVERNOR:-performance}"
+
+log "开始构建 rootfs.img"
+log "hostname=${TARGET_HOSTNAME} ubuntu=${UBUNTU_VERSION}/${UBUNTU_ARCH} mesa=${INSTALL_MESA} cpu_max=${CPU_MAX_MHZ:-full} governor=${GOVERNOR}"
+
+fetch_base
+mk_fs_img
+mount_fs_img
+trap 'umount_fs_img' EXIT INT TERM
+
+# ---- 先确认 armhf 能真跑起来（binfmt/qemu 没生效就在这一步停住）----
+$SUDO chroot "$MNT" /bin/true || die "armhf chroot 起不来（qemu-arm / binfmt 未生效）"
+log "armhf chroot 可执行"
+
+# ---- chroot 内配置 ----
+$SUDO cp rootfs/rootfs_inner.sh "$MNT/tmp/rootfs_inner.sh"
+$SUDO chmod +x "$MNT/tmp/rootfs_inner.sh"
+$SUDO chroot "$MNT" /usr/bin/env \
+    MIRROR="$MIRROR" MIRROR_FALLBACK="$MIRROR_FALLBACK" UBUNTU_CODENAME="$UBUNTU_CODENAME" \
+    HOSTNAME_T="$TARGET_HOSTNAME" TIMEZONE="$TIMEZONE" ROOT_PASSWORD="$ROOT_PASSWORD" \
+    INSTALL_MESA="$INSTALL_MESA" INSTALL_SSH="$INSTALL_SSH" CPU_MAX_MHZ="$CPU_MAX_MHZ" \
+    GOVERNOR="$GOVERNOR" \
+    /bin/bash /tmp/rootfs_inner.sh
+
+# ---- 内核模块（必须在 chroot 退出后、卸载之前）----
+if [ -n "$KERNEL_DIR" ] && [ -d "$KERNEL_DIR" ]; then
+  log "装内核模块到 $MNT/lib/modules"
+  ( cd "$KERNEL_DIR" && $SUDO make INSTALL_MOD_PATH="$MNT" ARCH="$ARCH" modules_install )
+  ls "$MNT"/lib/modules/*/ >/dev/null 2>&1 || die "模块没装进 rootfs"
+else
+  log "⚠️ 未给 KERNEL_DIR，跳过 modules_install"
+fi
+
+# ---- 构建戳：刷完 cat /etc/rk3188-build 就知道是哪一次构建 ----
+printf 'build: run=%s kernel=%s mesa=%s cpu_max=%s governor=%s arch=%s\n' \
+  "$RUN_ID" "$KERNEL_VER" "$INSTALL_MESA" "${CPU_MAX_MHZ:-full}" "$GOVERNOR" "$ARCH" \
+  | $SUDO tee "$MNT/etc/rk3188-build" >/dev/null
+$SUDO chmod 644 "$MNT/etc/rk3188-build"
+
+# 仿真器不能留在镜像里
+$SUDO rm -f "$MNT/usr/bin/qemu-arm-static"
+
+audit_rootfs
+$SUDO sync
+umount_fs_img
+trap - EXIT INT TERM
+
+log "e2fsck 只读校验"
+$SUDO e2fsck -fn "$ROOTFS_IMG" | tail -3 || true
+ls -l "$ROOTFS_IMG"
+log "rootfs.img 完成"

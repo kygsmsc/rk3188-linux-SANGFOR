@@ -1,97 +1,105 @@
-# RK3188 瘦终端 Linux 移植（aDesk-STD-200H-s / WI3310A_V20）
+# RK3188 aDesk-STD-200H-s — 主线 Linux 在线编译工程（规范版）
 
-把一台 RK3188 瘦终端（1GB DDR3 / 4GB eMMC / 无 WiFi 贴片）刷成能跑 CWNAS 的
-Ubuntu 22.04 系统：内核 **6.12.116 armhf** + Ubuntu Base 22.04 armhf，
-由 GitHub Actions 在线构建。
+盒子硬件：4×Cortex-A9 / 1GB DDR3 / 4GB eMMC / 6×USB2.0（末口 OTG）/ 百兆网口（RTL8201F）/
+HDMI（MS7210 做 RGB→TMDS）/ 模拟音频（ES8316）/ 三个按键（burn、reset、power）/
+RK808-B 电源管理 / FE2.1 USB Hub。无 WiFi 芯片。
 
-**设计原则**：板级差异全部落在 **DTS**，需要驱动配合的落在 **`kernel/patches/`**，
-rootfs 里不放任何硬件相关脚本。
-
-> **本包 = 归档基线 + 三个开关（`mali400` / `hantro` / `hdmi_stable`）**
->
-> 基线是 `性能收口-稳定增强-验收归档.zip` 那一套（eMMC 中断已真正绑到 CPU2）。
-> 三个开关**全关**时，编出来的 `boot.img` / `rootfs.img` 与基线包一致：
-> 内核配置、DTS、三份 parameter、rootfs 内容、ms7210 驱动都不变 —— 开关是
-> "只加不减"的增量注入（内核配置只替换那一行 `is not set`、`&gpu` 只追加到
-> 内核树里的 DTS 副本、Mesa 只在 chroot 里按开关装、ms7210 的时序修复是
-> 编号 0007 的独立补丁，关掉就根本不打）。构建期有双向断言，跑完看日志即可。
->
-> `hdmi_stable` 这条是 **2026-12-18** 新加的：v2 那个包（b32）5 次冷启动全部
-> 进了 login，但 HDMI 有 2/5 次不对（一次黑屏 20s，一次每 5s 黑一下），
-> 定位在 MS7210 的 CTS 判稳时机上，详见 `docs/版本记录-归档开关版.md` 的 v3 段。
-
----
+产物只有两件：`boot.img`（纯内核 + dtb，无 ramdisk）和 `rootfs.img`（Ubuntu Base 22.04 armhf，2GB ext4）。
+用 `parameter.txt` 交给 loader，按分区刷入即可。
 
 ## 目录
 
 ```
-.
-├── .github/workflows/build.yml   Actions 主流程（取内核 → 打补丁 → 编内核 → boot.img → rootfs.img → 自检）
-├── build_rootfs.sh               rootfs 构建入口（薄壳，调 rootfs/common.sh）
-├── kernel/
-│   ├── configs/rk3188_defconfig  内核配置（HZ=250 + PREEMPT、SMP 四核、governor=performance、CMA 64M …）
-│   ├── dts/rk3188-adesk-std.dts  板级 DTS（唯一真源）
-│   └── patches/                  三个主补丁（一驱动一份）+ 0007 ms7210 时序修复（hdmi_stable 控制）
-├── rootfs/
-│   ├── common.sh                 下载 Ubuntu Base → chroot → 审计
-│   └── rootfs_inner.sh           chroot 内脚本（用户、服务、zram、中断亲和、瘦身）
-├── flash/
-│   ├── parameter.txt             主刷（init=/sbin/init）
-│   ├── parameter-shell.txt       救援（init=/bin/sh，串口进 shell）
-│   └── parameter-1cpu.txt        单核对照（主参数 + maxcpus=1）
-├── tools/
-│   ├── mkinitramfs.py            造/校验救援 initramfs
-│   ├── inspect_rk_img.sh         镜像体检（ANDROID! 头、CMDLINE、分区）
-│   └── gpu-check.sh              板上自查（GPU/硬解/eMMC 中断绑核；mali400 开时才入盘）
-└── docs/
-    ├── 移植总纲.md               原厂取证、上电时序、各硬件方案、构建与刷机
-    ├── 验收与问题.md             逐项验收命令 + 已知问题与结论
-    ├── 版本记录-归档开关版.md     这一支的版本台账（v1 起）
-    ├── 试验-图形与硬解.md         三个开关的用法、验收与回退
-    └── 参考/                     PCB 标注图、RK808 引脚参考图
+.github/workflows/build.yml   在线编译：内核 → boot.img → rootfs.img → zip
+kernel/configs/3188_defconfig 来自 Armbian 21.05 rk3188 镜像的 config-5.10.27-rk3188（原样）
+kernel/dts/rk3188-adesk-std-200h-s.dts   板级设备树（按原厂加载顺序组织）
+kernel/patches/               板级驱动补丁
+  0001-board-platform.patch    RTL8201F PHY / ARC EMAC / RK8xx MFD / 电源键 / dwc2
+  0002-audio-es8316-i2s.patch  ES8316 + Rockchip I2S
+  0003-hdmi-ms7210.patch       MS7210 RGB→HDMI 发送器驱动
+  0004-hdmi-tx-stability.patch MS7210 CTS 判稳 + 四轮重试（hdmi_stable 开关控制）
+build_rootfs.sh                rootfs.img 构建入口（建镜像 → 挂载 → chroot → 装模块 → 审计）
+rootfs/common.sh              公用层：下载校验、qemu-arm 仿真、挂载、发货前审计
+rootfs/rootfs_inner.sh        chroot 内的全部配置：基础包、串口/网络、看门狗，
+                              以及性能与内存调优（governor/IO 调度/IRQ 亲和/zram/日志）
+flash/parameter.txt           主刷参数（root=/dev/mmcblk1p1）
+flash/parameter-shell.txt     救援参数（init=/bin/sh，系统起不来时用）
+docs/原厂加载顺序.md          原厂 TTL 跑马的驱动顺序 → 本树节点/驱动的对照表
+docs/性能与内存优化.md        每一项调优的取值、理由、怎么撤
 ```
 
----
+## 四个用户自选项（编译前在 Actions 页面勾选）
 
-## 三个主补丁（+ 可选的 0007）
+| 开关 | 默认 | 作用 | 实现方式 |
+|---|---|---|---|
+| `mali400` | 开 | Mali-400 GPU（lima） | `CONFIG_DRM_LIMA` + DTS `&gpu` |
+| `hantro` | 开 | H.264 硬解（vpu） | `CONFIG_VIDEO_HANTRO` + `_ROCKCHIP` 两个都 =y |
+| `hdmi_stable` | 开 | ms7210 显示稳定性（CTS 判稳 + 四轮重试） | 是否打 `0004` 补丁 |
+| `cpu_max_mhz` | `full` | CPU 最高档：full / 1608 / 1416 / 1200 / 1008 | 板级 DTS 里 `/delete-node/` 删 OPP 高档 |
+| `cpu_governor` | `performance` | 调频策略：performance（性能版）/ ondemand（折中）/ powersave（省电版） | rootfs 写 `/etc/cpu-governor.conf` + `cpu-governor.service` |
 
-| 文件 | 内容 |
-|---|---|
-| `0001-board-platform.patch` | 板级平台：① RTL8201F 的 RMII 主从 + rx 相位（probe 写一次、up 按需补写，不做 BMCR 复位）；② rk8xx 注册真正的 `POWER_OFF`（`DEV_OFF`）+ 冷启动门禁（RK808 RTC 域 `0x13` 写标记）；③ dwc2 host 初始化按 DT 延时，规避 FE2.1 hub 上电抖动 |
-| `0002-audio-es8316-i2s.patch` | 音频：① ES8316 板级支持（HPMIX DAC、DT 默认音量、MCLK 倍数退档、掉电后按 regmap 缓存补回音量）；② rockchip I2S 预热 `sclk_i2s0` + 同一套 MCLK 退档 |
-| `0003-hdmi-ms7210-optional.patch` | `drivers/video/ms7210/`：MS7210 只做 I2C 配置，DRM 侧走主线 VOP + `rockchip_rgb` + `panel-dpi`，1920x1080@60 |
-| `0007-hdmi-tx-stability.patch` | MS7210 输出稳定性：CTS 连续两次判稳 + 第二遍 program 掉锁当场补救 + 点亮后 60s TX 状态监视。**只在 `hdmi_stable=yes` 时打**，关掉则 `ms7210.c` 与归档基线逐字节一致 |
+性能版与省电版用的**是同一份内核**：三个 governor 在 `.config` 里都是 `=y`，产物差别只在 rootfs 里的一个配置文件和包名（`rk3188-linux-<档位>-<策略>.zip`）。板上想临时换策略：
 
----
+```sh
+sed -i 's/^GOV=.*/GOV=powersave/' /etc/cpu-governor.conf && systemctl restart cpu-governor
+```
 
-## 构建与刷机
+`cpu_max_mhz` 走设备树而不是运行时写 `scaling_max_freq`：频率表里根本没有高挡，
+cpufreq-dt 就不会选它，`vdd_arm` 也不会走到对应电压，重启后不会"自己升回去"。
 
-1. 把整个仓库推到 GitHub，跑 `Build` workflow（`workflow_dispatch`）。
-2. 产物里有 `boot.img`（1080p60）/ `boot-720p.img`（720p60）/ `rootfs.img` /
-   `parameter.txt` / `boot-rescue.img`。两套 boot 用的是同一份内核与同一份
-   CMDLINE，只有 DTB 里的显示时序不同；`parameter.txt` 里没有分辨率开关。
-3. 用 RKDevTool（loader 模式）按 `parameter.txt` 的布局刷：`boot` 区刷 `boot.img`，
-   `rootfs` 区刷 `rootfs.img`；第一次或改过分区时 `rootfs.img` 必须整段重刷。
-4. 救砖/进 shell：同一个 `boot.img` + `parameter-shell.txt`（`init=/bin/sh`）。
-5. 屏幕上出不来画面（电视/显示器不认 1080p）：把 `boot` 区换成 `boot-720p.img`
-   重刷这一行，其余不动。
-5. 完整步骤与校验点在 `docs/移植总纲.md`，刷完逐项验收看 `docs/验收与问题.md`。
+## 与原版教程不同的四处（都是实机踩出来的）
 
----
+1. **`root=/dev/mmcblk1p1`**，不是教程的 `mmcblk0p1`。本机 eMMC 挂在 dw-mci 上，
+   主线只枚举出 `mmcblk1`（另有 boot0/boot1），写 `mmcblk0p1` 会 `unknown-block(0,0)`。
+2. **必须显式打开 `CONFIG_PARTITION_ADVANCED` + `CONFIG_CMDLINE_PARTITION`**。
+   教程那版 `config-5.10.27-rk3188` 里只有老符号 `BLK_CMDLINE_PARSER=y`，
+   6.12 改名了，`olddefconfig` 不会迁移；漏了就解析不到 `blkdevparts` 的分区表。
+3. **硬解必须 `VIDEO_HANTRO=y` 且 `VIDEO_HANTRO_ROCKCHIP=y`**。6.12 里前者是 tristate、
+   后者是 bool 且 `depends on` 前者；写成 `=m` 时那个 bool 会被 Kconfig 直接丢弃。
+4. **boot.img 不带 ramdisk**（`ramdisk_size=0`），cmdline 由 `parameter.txt` 提供。
+   老 loader 支持这个形态，教程也是这个形态。
 
-## 当前状态
+## rootfs 分层（沿用原 common.sh / rootfs_inner.sh 的分工）
 
-| 功能 | 状态 | 关键实现 |
-|---|---|---|
-| eMMC 启动 / 串口 / 四核调频 | 正常 | DTS + defconfig（1608MHz ×4，performance） |
-| 网口（RTL8201FN 百兆） | 正常 | DTS `realtek,rmii-*` + `0001` |
-| USB 5V 供电 / FE2.1 七口 hub / OTG 直连 | 正常 | DTS `usb_5v`、`snps,host-init-delay-ms` + `0001` |
-| `poweroff` 写 `DEV_OFF` | 正常（板子在时保持断电，短按才回来） | `0001` 的 `SYS_OFF_MODE_POWER_OFF` |
-| 电源键冷启动门禁 | 正常 | `0001` + DTS `adesk,cold-boot-gate` |
-| 电源键进系统后可用 | 正常：短按无动作 / 1.5s 内双击关机 / 按住 ≈10s 由 PMIC 硬件关机 | `0001` 的 `adesk-pwrkey` cell + `drivers/input/misc/adesk-pwrkey.c` + `powerkeyd.sh` |
-| ES8316 音频 | 正常（8k～48k 全通，48k/16k 实测出声） | `0002` + DTS |
-| MS7210 HDMI | 正常：1080p60 / 148.5MHz，8.5s 亮屏，屏上是启动日志 + 登录口 | 主线 VOP + `rockchip_rgb` + `panel-dpi` + `0003` |
-| 硬件看门狗 | 正常（实机已验证 30s） | DTS `&wdt` + systemd `RuntimeWatchdogSec=30s`（不另设日志打点） |
+```
+build_rootfs.sh      串流程，负责模块安装、构建戳、卸载、fsck
+ └ common.sh         下载+sha256、建 ext4、qemu-arm-static、绑定挂载、发货前审计
+ └ rootfs_inner.sh   chroot 内：包、串口、网络、看门狗、性能、内存
+```
 
-已知未解项（极少数冷启动卡死、性能偏弱）见
-`docs/验收与问题.md`。
+为什么拆开：rootfs 里凡是"写什么配置文件"的事都集中在 `rootfs_inner.sh`，
+可以脱离 CI 单独验证——
+
+```sh
+TARGET_DIR=/tmp/rt DRY_RUN=1 bash rootfs/rootfs_inner.sh   # 只写文件、不打 sudo
+```
+
+调优清单与撤销方法见 `docs/性能与内存优化.md`。
+
+## 构建
+
+Actions → `rk3188-linux` → Run workflow，勾选五个开关，等 20~40 分钟，
+下载 `rk3188-linux-<档位>-<策略>-<run编号>` 产物（zip 内部就是 `boot.img` + `rootfs.img` + parameter）。
+
+两套对照的最省事打法：同样的 mali400/hantro/hdmi_stable，只改 `cpu_governor` 跑两次，
+产物文件名自带 `-performance` / `-powersave`，刷完 `cat /etc/rk3188-build` 可核对。
+
+## 刷写
+
+1. 进 loader 模式（按住 reset 上电，或短接），用 `RKDevTool` / `upgrade_tool`；
+2. `boot.img` → boot 分区（0x00008000@0x00002000）；
+3. `rootfs.img` → rootfs 分区（从 24MB 起，`blkdevparts=mmcblk1:-@24M(rootfs)`）；
+4. `parameter.txt` → parameter（loader 读 CMDLINE）。
+   系统起不来时换成 `parameter-shell.txt`（`init=/bin/sh`），串口直接进 shell 修。
+
+串口：UART2，115200 8N1，物理口就是板上的 TTL 排针。默认 root 密码 `root`，SSH 走 eth0。
+
+## 已知事项
+
+- 看门狗 `dw_wdt` 在 DTS 里打开、systemd 按 30s 喂狗；串口会有一行
+  `dw_wdt 2004c000.watchdog: No valid TOPs array specified`，这是该 IP 无 TOP 表的常规告警，
+  不影响计数与复位。
+- 1.6GHz 档在原厂是 `suspend freq`，对多数片子属边缘档。若遇到开机初期重负载下卡死，
+  先把 `cpu_max_mhz` 设成 `1416` 出一版对照。
+- `CONFIG_WATCHDOG_SYSFS` 在上游默认未开，本树未改：`/sys/class/watchdog/watchdog0/` 下
+  没有 `timeout/bootstatus`。要做"上次是不是看门狗复位"的验尸，需另开该符号重编。

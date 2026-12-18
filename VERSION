@@ -1,1 +1,5 @@
-v5
+规范版 v3
+kernel 6.12.117 / Ubuntu Base 22.04.5 armhf
+新增第五个编译开关 cpu_governor（performance/ondemand/powersave）
+同一份内核出性能版与省电版；包名 rk3188-linux-<档位>-<策略>.zip
+2026-12-18
