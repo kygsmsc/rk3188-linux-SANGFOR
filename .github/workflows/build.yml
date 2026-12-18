@@ -2,11 +2,11 @@ name: rk3188-linux
 
 # =============================================================================
 # RK3188 瘦终端 aDesk-STD-200H-s（WI3310A_V20，4×A9 / 1GB DDR3 / 4GB eMMC）
-# 主线 Linux 6.12.117 + Ubuntu Base 22.04 armhf，在线出 boot.img + rootfs.img
+# 主线 Linux + Ubuntu / Debian armhf，在线出 boot.img + rootfs.img + dtb
 #
-# 做法严格按「rk3188 自行编译 linux 刷机包教程」的流程：
+# 流程（按「rk3188 自行编译 linux 刷机包教程」）：
 #   内核源码（kernel.org）→ 3188_defconfig → zImage + dtb → mkbootimg → boot.img
-#   Ubuntu Base → truncate/mkfs → chroot 配置 → modules_install → rootfs.img
+#   rootfs 基础包 → truncate/mkfs → chroot 配置 → modules_install → rootfs.img
 #
 # 与教程不同的四处，都是实机踩出来的，改不得：
 #   1) root=/dev/mmcblk1p1，不是教程里的 mmcblk0p1。
@@ -16,10 +16,21 @@ name: rk3188-linux
 #      6.12 改了名，olddefconfig 不会帮你迁移，漏了就没有 blkdevparts 分区表。
 #   3) 硬解在这份 defconfig 里只能是 =m：VIDEO_HANTRO 是 tristate 且 depends on
 #      VIDEO_DEV，而本 config 是 MEDIA_SUPPORT=m / VIDEO_DEV=m，把 HANTRO 写 =y
-#      会被 olddefconfig 自动降回 m（v1 CI 就是挂在这里）。取值保持 Armbian 原样
-#      HANTRO=m + ROCKCHIP=y，模块 hantro-vpu.ko 由 rootfs 里的 modorder 开机加载。
+#      会被 olddefconfig 自动降回 m。取值保持 Armbian 原样 HANTRO=m + ROCKCHIP=y，
+#      模块 hantro-vpu.ko 由 rootfs 里的 modorder 开机加载。
 #   4) boot.img 不带 ramdisk（ramdisk_size=0）。老的 RK3188 loader 支持，
 #      cmdline 由 parameter.txt 交给内核，教程里也是这个形态。
+#
+# 可自定义（以前写死的东西全提成输入）：
+#   distros          both / ubuntu / debian —— both 时两个 job 并行，各出各的包
+#   ubuntu_version   22.04.5 / 24.04.5，或只写 22.04（自动取该系列最新点版本）
+#   debian_suite     bookworm(12) / trixie(13)
+#   debian_snapshot  LXC 快照目录名；留空走固定表 —— 钉死版本，不用"最新"
+#   kernel_ver       kernel.org 正式版号，如 6.12.117 / 6.6.30
+#   *_mirror         apt 源（Ubuntu armhf 必须用 *-ports 类源）
+#   root_password    root 密码（默认 root123）
+#   mac_addr         eth0 MAC，写进板级 DTS 的 local-mac-address（默认 02:ad:3e:31:88:01）
+#   rootfs_size      rootfs.img 大小（默认 1G；装太满构建会失败并提示调大）
 #
 # 用户自选项（编译前在 Actions 页面勾选）：
 #   mali400      Mali-400（lima 驱动）开/关
@@ -34,6 +45,52 @@ name: rk3188-linux
 on:
   workflow_dispatch:
     inputs:
+      distros:
+        description: "出哪些发行版（both=Ubuntu+Debian 两个 job 并行）"
+        type: choice
+        default: "both"
+        options: ["both", "ubuntu", "debian"]
+      ubuntu_version:
+        description: "Ubuntu 版本（22.04.5 / 24.04.5；只写 22.04 则取该系列最新点版本）"
+        type: string
+        default: "22.04.5"
+      debian_suite:
+        description: "Debian 代号"
+        type: choice
+        default: "bookworm"
+        options: ["bookworm", "trixie"]
+      debian_snapshot:
+        description: "Debian LXC 快照目录名；留空走固定表，latest=取最新（不推荐）"
+        type: string
+        default: ""
+      kernel_ver:
+        description: "内核版本（kernel.org 正式版，如 6.12.117）"
+        type: string
+        default: "6.12.117"
+      root_password:
+        description: "root 密码（串口与 SSH 登录用；4~32 位，不能含冒号/空格）"
+        type: string
+        default: "root123"
+      mac_addr:
+        description: "eth0 的 MAC（写进板级 DTS 的 local-mac-address）"
+        type: string
+        default: "02:ad:3e:31:88:01"
+      rootfs_size:
+        description: "rootfs.img 大小（1G/2G/1536M；装得太满构建会自己报错）"
+        type: string
+        default: "1G"
+      ubuntu_mirror:
+        description: "Ubuntu apt 源（armhf 必须用 *-ports 类源）"
+        type: string
+        default: "http://repo.huaweicloud.com/ubuntu-ports"
+      ubuntu_mirror_fallback:
+        description: "Ubuntu 备用源（主源 apt update 失败时换它）"
+        type: string
+        default: "http://ports.ubuntu.com/ubuntu-ports"
+      debian_mirror:
+        description: "Debian apt 源（debian-security 由它自动派生）"
+        type: string
+        default: "https://mirrors.aliyun.com/debian"
       mali400:
         description: "Mali-400 GPU（lima）"
         type: boolean
@@ -50,44 +107,192 @@ on:
         description: "CPU 最高档（设备树删 OPP 实现）"
         type: choice
         default: "full"
-        options:
-          - "full"
-          - "1608"
-          - "1416"
-          - "1200"
-          - "1008"
+        options: ["full", "1608", "1416", "1200", "1008"]
       cpu_governor:
         description: "CPU 调频策略（performance=性能版 / powersave=省电版 / ondemand=折中）"
         type: choice
         default: "performance"
-        options:
-          - "performance"
-          - "ondemand"
-          - "powersave"
+        options: ["performance", "ondemand", "powersave"]
+
+# 发布到 Releases 要写权限，默认 token 只给读
+permissions:
+  contents: write
 
 env:
   ARCH: arm
   CROSS_COMPILE: arm-linux-gnueabihf-
-  KERNEL_VER: 6.12.117
   BOARD_DTS: rk3188-adesk-std-200h-s.dts
   BOARD_DTB: rk3188-adesk-std-200h-s.dtb
+  KERNEL_VER: ${{ inputs.kernel_ver }}
 
 jobs:
-  build:
+  # ---------------------------------------------------------------- 构建矩阵
+  meta:
     runs-on: ubuntu-22.04
-    timeout-minutes: 120
-    # 发布到 Releases 要写权限，默认 token 只给读
-    permissions:
-      contents: write
+    timeout-minutes: 10
+    outputs:
+      matrix: ${{ steps.gen.outputs.matrix }}
+    steps:
+      - name: 生成构建矩阵
+        id: gen
+        env:
+          DISTROS: ${{ inputs.distros }}
+          UBV: ${{ inputs.ubuntu_version }}
+          DBV: ${{ inputs.debian_suite }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, re, sys
+
+          distros = os.environ["DISTROS"].strip()
+          ubv     = os.environ["UBV"].strip()
+          dbv     = os.environ["DBV"].strip()
+
+          # 内核版本号格式：主.次[.补丁]
+          kv = os.environ.get("KERNEL_VER", "").strip()
+          if not re.fullmatch(r"[0-9]+\.[0-9]+(\.[0-9]+)?", kv):
+              sys.exit("❌ kernel_ver 格式不对：%r（要 6.12.117 这种）" % kv)
+
+          if distros not in ("both", "ubuntu", "debian"):
+              sys.exit("❌ distros=%r 不认识（both / ubuntu / debian）" % distros)
+
+          entries = []
+          # 只校验本次真正要出的那个发行版，选 debian 时不因为 ubuntu_version 填错而失败
+          if distros in ("both", "ubuntu"):
+              if not re.fullmatch(r"[0-9]+\.[0-9]+(\.[0-9]+)?", ubv):
+                  sys.exit("❌ ubuntu_version 格式不对：%r（要 22.04 或 22.04.5）" % ubv)
+              majmin = ".".join(ubv.split(".")[:2])
+              codename = {"22.04": "jammy", "24.04": "noble"}.get(majmin)
+              if not codename:
+                  sys.exit("❌ 不支持的 Ubuntu 版本 %s（本树只认 22.04 / 24.04）" % ubv)
+              entries.append({
+                  "distro": "ubuntu",
+                  "version": ubv,
+                  "codename": codename,
+                  "tag": "ubuntu-%s" % ubv,
+              })
+          if distros in ("both", "debian"):
+              if dbv not in ("bookworm", "trixie"):
+                  sys.exit("❌ debian_suite=%r 不认识（bookworm / trixie）" % dbv)
+              num = {"bookworm": "12", "trixie": "13"}[dbv]
+              entries.append({
+                  "distro": "debian",
+                  "version": dbv,
+                  "codename": dbv,
+                  "tag": "debian-%s" % num,
+              })
+          if not entries:
+              sys.exit("❌ distros=%r 不认识（both / ubuntu / debian）" % distros)
+
+          matrix = {"include": entries}
+          js = json.dumps(matrix, ensure_ascii=False)
+          print("本次要出的发行版：")
+          for e in entries:
+              print("  %-8s %-10s codename=%s tag=%s"
+                    % (e["distro"], e["version"], e["codename"], e["tag"]))
+          print(js)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write("matrix=%s\n" % js)
+          PY
+
+  # ---------------------------------------------------------------- 主构建
+  build:
+    needs: meta
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.meta.outputs.matrix) }}
 
     steps:
+      - name: 校验输入
+        run: |
+          set -euo pipefail
+          echo "kernel_ver  = $KERNEL_VER"
+          echo "distro      = ${{ matrix.distro }} ${{ matrix.version }} (codename=${{ matrix.codename }})"
+          echo "ubuntu src  = ${{ inputs.ubuntu_mirror }}"
+          echo "debian src  = ${{ inputs.debian_mirror }}"
+
+          # 内核号必须是 kernel.org 的正式版形态，否则后面拼 URL 必 404
+          echo "$KERNEL_VER" | grep -qE "^[0-9]+\.[0-9]+(\.[0-9]+)?$" \
+            || { echo "❌ kernel_ver 不是合法版本号：<$KERNEL_VER>"; exit 1; }
+          # 主版本 → kernel.org 的下载目录（6.12.117 在 v6.x，5.15.x 在 v5.x）
+          SERIES="v$(echo "$KERNEL_VER" | cut -d. -f1).x"
+          echo "kernel src  = https://cdn.kernel.org/pub/linux/kernel/${SERIES}/linux-${KERNEL_VER}.tar.xz"
+
+          # root 密码：chpasswd 走 "user:pass" 格式，密码里带冒号会被截断；空格在 SSH 上也容易出事
+          echo "${{ inputs.root_password }}" | grep -qE '^[^:[:space:]]{4,32}$' \
+            || { echo "❌ root_password 不合规：要 4~32 位，且不能含冒号与空格"; exit 1; }
+
+          # rootfs 大小：数字 + G/M。小于 512M 装不下，超过 8G 的 eMMC 也放不进
+          SZ="${{ inputs.rootfs_size }}"
+          echo "$SZ" | grep -qE '^[0-9]+[MG]$' \
+            || { echo "❌ rootfs_size 要写成 1G / 2G / 1536M 这种：<$SZ>"; exit 1; }
+          case "$SZ" in
+            *G) MB=$(( ${SZ%G} * 1024 )) ;;
+            *M) MB=${SZ%M} ;;
+          esac
+          if [ "$MB" -lt 512 ]; then
+            echo "❌ rootfs_size=${SZ} 太小（${MB}MB），至少 512M，建议 1G 起"; exit 1
+          fi
+          if [ "$MB" -gt 8192 ]; then
+            echo "❌ rootfs_size=${SZ} 超过 8G，本机 eMMC 只有 4G，装不下"; exit 1
+          fi
+          echo "rootfs size = ${SZ}（${MB}MB）"
+
+          # MAC：六组两位十六进制（更细的合法性检查在写 DTS 那一步的 python 里）
+          echo "${{ inputs.mac_addr }}" | grep -qiE '^([0-9a-f]{2}:){5}[0-9a-f]{2}$' \
+            || { echo "❌ mac_addr 格式不对：<${{ inputs.mac_addr }}>（示例 02:ad:3e:31:88:01）"; exit 1; }
+          echo "eth0 mac    = ${{ inputs.mac_addr }}"
+
+          # 只校验本 job 真要用的那个源
+          if [ "${{ matrix.distro }}" = "ubuntu" ]; then
+            [ -n "${{ inputs.ubuntu_mirror }}" ] || { echo "❌ ubuntu_mirror 是空的"; exit 1; }
+            [ -n "${{ inputs.ubuntu_mirror_fallback }}" ] || { echo "❌ ubuntu_mirror_fallback 是空的"; exit 1; }
+          else
+            [ -n "${{ inputs.debian_mirror }}" ] || { echo "❌ debian_mirror 是空的"; exit 1; }
+          fi
+
+          # Debian 快照：留空走固定表（钉死版本），其余必须是 YYYYMMDD_HH:MM 或 latest
+          SNAP=""
+          if [ "${{ matrix.distro }}" = "debian" ]; then
+            SNAP="${{ inputs.debian_snapshot }}"
+            if [ -z "$SNAP" ]; then
+              case "${{ matrix.codename }}" in
+                bookworm) SNAP="20261217_05:34" ;;
+                trixie)   SNAP="20261217_05:41" ;;
+                *)        echo "❌ ${{ matrix.codename }} 没有固定快照，请在 debian_snapshot 里填一个"; exit 1 ;;
+              esac
+              echo "debian_snapshot 留空 → 固定表 ${{ matrix.codename }} = <${SNAP}>"
+            fi
+            if ! echo "$SNAP" | grep -qE "^[0-9]{8}_[0-9]{2}:[0-9]{2}$"; then
+              [ "$SNAP" = "latest" ] || {
+                echo "❌ debian_snapshot 格式不对：<$SNAP>（要 20261217_05:34 或 latest）"; exit 1;
+              }
+            fi
+            echo "snapshot    = $SNAP"
+          fi
+
       - name: 取源码
         uses: actions/checkout@v4
 
       - name: 记录本次开关
+        env:
+          PW_IN: ${{ inputs.root_password }}
         run: |
+          # 密码不进公开日志：只打位数，完整值在包里的 构建说明.txt
+          PW_LEN=${#PW_IN}
           cat <<EOF
           ===== 本次构建开关 =====
+          distro       = ${{ matrix.distro }} ${{ matrix.version }} (codename=${{ matrix.codename }})
+          kernel       = $KERNEL_VER
+          root 密码    = ****（${PW_LEN} 位，完整值见包内 构建说明.txt）
+          eth0 MAC     = ${{ inputs.mac_addr }}（DTS local-mac-address）
+          rootfs 大小  = ${{ inputs.rootfs_size }}
+          ubuntu 源    = ${{ inputs.ubuntu_mirror }}
+          ubuntu 备用  = ${{ inputs.ubuntu_mirror_fallback }}
+          debian 源    = ${{ inputs.debian_mirror }}
+          debian 快照  = ${{ inputs.debian_snapshot }}
           mali400      = ${{ inputs.mali400 }}
           hantro       = ${{ inputs.hantro }}
           hdmi_stable  = ${{ inputs.hdmi_stable }}
@@ -108,15 +313,19 @@ jobs:
       - name: 下载内核
         run: |
           set -euo pipefail
+          SERIES="v$(echo "$KERNEL_VER" | cut -d. -f1).x"
           for i in 1 2 3; do
-            echo "第 ${i} 次下载 linux-${KERNEL_VER}.tar.xz"
+            echo "第 ${i} 次下载 linux-${KERNEL_VER}.tar.xz（目录 ${SERIES}）"
             if wget -q --timeout=60 --tries=3 \
-                 "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-${KERNEL_VER}.tar.xz"; then
+                 "https://cdn.kernel.org/pub/linux/kernel/${SERIES}/linux-${KERNEL_VER}.tar.xz"; then
               break
             fi
             sleep 10
           done
-          test -s "linux-${KERNEL_VER}.tar.xz" || { echo "❌ 内核源码下载失败"; exit 1; }
+          test -s "linux-${KERNEL_VER}.tar.xz" || {
+            echo "❌ 内核源码下载失败：linux-${KERNEL_VER}（先确认 ${SERIES} 里有这个版本）"
+            exit 1
+          }
           tar -xf "linux-${KERNEL_VER}.tar.xz"
           test -d "linux-${KERNEL_VER}" || { echo "❌ 解压失败"; exit 1; }
           echo "✅ 内核源码就绪：$(du -sh linux-${KERNEL_VER} | cut -f1)"
@@ -125,16 +334,14 @@ jobs:
         run: |
           set -euo pipefail
           cd "linux-${KERNEL_VER}"
-          PATCHES=(
-            ../kernel/patches/0001-board-platform.patch
-            ../kernel/patches/0002-audio-es8316-i2s.patch
-            ../kernel/patches/0003-hdmi-ms7210.patch
-          )
+          # 0001 是板级驱动主体（RTL8201F / ARC EMAC / RK8xx MFD / 电源键 / 音频 /
+          # ms7210 HDMI），四段原本分开，合成一个纯 diff 文件按序应用，少三个文件少三处出错点。
+          PATCHES=(../kernel/patches/0001-rk3188-board.patch)
           if [ "${{ inputs.hdmi_stable }}" = "true" ]; then
-            PATCHES+=(../kernel/patches/0004-hdmi-tx-stability.patch)
-            echo "hdmi_stable=true → 追加 0004"
+            PATCHES+=(../kernel/patches/0002-hdmi-tx-stability.patch)
+            echo "hdmi_stable=true → 追加 0002（ms7210 四轮重试 + CTS 判稳）"
           else
-            echo "hdmi_stable=false → 不打 0004（保留 ms7210 基本驱动，只去掉重试/判稳）"
+            echo "hdmi_stable=false → 只打 0001（保留 ms7210 基本驱动，去掉重试/判稳）"
           fi
           for p in "${PATCHES[@]}"; do
             echo "----- 打 $(basename "$p") -----"
@@ -153,8 +360,8 @@ jobs:
           cp ../kernel/configs/3188_defconfig arch/arm/configs/3188_defconfig
           make ARCH="${ARCH}" 3188_defconfig
 
-          # 教程那版 config-5.10.27-rk3188 直接搬过来，olddefconfig 会丢掉 6.12
-          # 里不存在的符号并补新符号默认值。下面这些是"丢了就开不了机"的，必须显式点开。
+          # 教程那版 config-5.10.27-rk3188 直接搬过来，olddefconfig 会丢掉新内核里
+          # 不存在的符号并补新符号默认值。下面这些是"丢了就开不了机"的，必须显式点开。
           ENABLE=(
             CONFIG_OF_EARLY_FLATTREE CONFIG_DEVTMPFS CONFIG_BLK_DEV_INITRD
             CONFIG_ARM_APPENDED_DTB CONFIG_ARM_ATAG_DTB_COMPAT
@@ -190,7 +397,6 @@ jobs:
           # VIDEO_HANTRO depends on VIDEO_DEV，而本 config 是 MEDIA_SUPPORT=m / VIDEO_DEV=m，
           # 所以 HANTRO 的合法上限是 m（写 y 会被 olddefconfig 降回 m）。
           # ROCKCHIP 那个 bool 在父项为 m 时仍是 y，含义是"该片段编进 hantro-vpu.ko"。
-          # 装法：模块烘进 rootfs.img，开机由 rk3188-modorder 按原厂顺序加载。
           if [ "${{ inputs.hantro }}" = "true" ]; then
             scripts/config --module CONFIG_VIDEO_HANTRO
             scripts/config --enable CONFIG_VIDEO_HANTRO_ROCKCHIP
@@ -228,11 +434,36 @@ jobs:
           [ "$fail" = "0" ] || { echo "❌ 配置检查失败，不出包"; exit 1; }
           echo "✅ 配置检查通过"
 
-      - name: 装板级 DTS（含 cpu 档位）
+      - name: 装板级 DTS（含 MAC 与 cpu 档位）
         run: |
           set -euo pipefail
           cd "linux-${KERNEL_VER}"
           cp ../kernel/dts/${BOARD_DTS} arch/arm/boot/dts/rockchip/
+          P=arch/arm/boot/dts/rockchip/${BOARD_DTS}
+
+          # MAC 写进板级 DTS 的 local-mac-address：驱动 probe 时按 net/core/of_net.c 的
+          # 顺序会读到它，既不用改驱动也不用 udev 规则。校验与改写放在同一个 python 里，
+          # 格式/保留地址有问题立刻停，不会把一个坏 MAC 编进 dtb。
+          python3 - "$P" "${{ inputs.mac_addr }}" <<'PY'
+          import re, sys
+          p, mac = sys.argv[1], sys.argv[2].strip().lower()
+          if not re.fullmatch(r'[0-9a-f]{2}(:[0-9a-f]{2}){5}', mac):
+              raise SystemExit("❌ mac_addr 格式应为 6 组两位十六进制、冒号分隔，收到 %r" % mac)
+          if mac in ("00:00:00:00:00:00", "ff:ff:ff:ff:ff:ff"):
+              raise SystemExit("❌ %s 不能用作网卡 MAC" % mac)
+          if int(mac.split(':')[0], 16) & 1:
+              raise SystemExit("❌ %s 是组播地址（首字节 bit0=1），不能给网卡" % mac)
+          if not int(mac.split(':')[0], 16) & 2:
+              print("  ⚠️  %s 不是本地管理地址（首字节 bit1=0），可能与真实厂商 OUI 冲突" % mac)
+          arr = ' '.join(mac.split(':'))
+          s = open(p, encoding='utf-8').read()
+          new, n = re.subn(r'local-mac-address\s*=\s*\[[^\]]*\]\s*;',
+                           'local-mac-address = [%s];' % arr, s)
+          if n != 1:
+              raise SystemExit("❌ DTS 里 local-mac-address 出现 %d 次（应恰好 1 次）" % n)
+          open(p, 'w', encoding='utf-8').write(new)
+          print("  ✅ local-mac-address = [%s]" % arr)
+          PY
 
           # CPU 最高档：6.12 的 rk3188.dtsi 里 CPU OPP 表带 label cpu0_opp_table
           # （节点名 opp-table-0，条目 opp-312000000 .. opp-1608000000）。
@@ -283,6 +514,11 @@ jobs:
           done
           grep -q "panel-dpi\|panel-timing" /tmp/board.dts || { echo "❌ dtb 里没有显示时序"; fail=1; }
 
+          # MAC 必须真的落在 dtb 里（dtc 反编译出来是 local-mac-address = [02 ad 3e 31 88 01];）
+          ARR=$(echo "${{ inputs.mac_addr }}" | tr 'A-Z' 'a-z' | tr ':' ' ')
+          grep -q "local-mac-address = \[$ARR\]" /tmp/board.dts \
+            || { echo "❌ dtb 里的 MAC 不是 ${{ inputs.mac_addr }}"; fail=1; }
+
           case "${{ inputs.cpu_max_mhz }}" in
             1416) grep -q "opp-1608000000" /tmp/board.dts && { echo "❌ 1416 档还留着 1608"; fail=1; } ;;
             1200) grep -q "opp-1416000000" /tmp/board.dts && { echo "❌ 1200 档还留着 1416"; fail=1; } ;;
@@ -323,7 +559,7 @@ jobs:
           print("✅ boot.img 结构校验通过")
           PY
 
-      - name: 建 rootfs.img（build_rootfs.sh：common.sh + rootfs_inner.sh）
+      - name: 建 rootfs.img（build_rootfs.sh 单文件：公用层 + --inner chroot 配置）
         run: |
           set -euo pipefail
           cd "$GITHUB_WORKSPACE"
@@ -336,8 +572,28 @@ jobs:
             *)         CAP="${{ inputs.cpu_max_mhz }}" ;;
           esac
 
+          # Debian 快照：留空走固定表（钉死版本，不用"最新"）
+          SNAP="${{ inputs.debian_snapshot }}"
+          if [ -z "$SNAP" ]; then
+            case "${{ matrix.codename }}" in
+              bookworm) SNAP="20261217_05:34" ;;
+              trixie)   SNAP="20261217_05:41" ;;
+            esac
+          fi
+
           ROOTFS_IMG=out/rootfs.img \
-          ROOTFS_SIZE=2G \
+          ROOTFS_SIZE="${{ inputs.rootfs_size }}" \
+          ROOT_PASSWORD="${{ inputs.root_password }}" \
+          ETH_MAC="${{ inputs.mac_addr }}" \
+          DISTRO="${{ matrix.distro }}" \
+          DISTRO_VER="${{ matrix.version }}" \
+          CODENAME="${{ matrix.codename }}" \
+          UBUNTU_VERSION="${{ matrix.version }}" \
+          DEBIAN_SUITE="${{ matrix.codename }}" \
+          DEBIAN_SNAPSHOT="${SNAP}" \
+          DEBIAN_MIRROR="${{ inputs.debian_mirror }}" \
+          MIRROR="${{ inputs.ubuntu_mirror }}" \
+          MIRROR_FALLBACK="${{ inputs.ubuntu_mirror_fallback }}" \
           KERNEL_DIR="linux-${KERNEL_VER}" \
           KERNEL_VER="${KERNEL_VER}" \
           ARCH="${ARCH}" \
@@ -378,20 +634,28 @@ jobs:
           cd "$GITHUB_WORKSPACE"
           cp -r flash/* out/
           cp README.md out/
+          # 板级 dtb 也放进包里：手里有 dtb 才能单换设备树、或用 dtc 反编译核对节点
+          cp "linux-${KERNEL_VER}/arch/arm/boot/dts/rockchip/${BOARD_DTB}" out/
           cat > out/构建说明.txt <<EOF
           RK3188 aDesk-STD-200H-s 主线 Linux 刷机包
-          kernel   : linux-${KERNEL_VER}
+          distro   : ${{ matrix.distro }} ${{ matrix.version }}（codename=${{ matrix.codename }}）
+          kernel   : linux-${KERNEL_VER}（kernel.org 主线）
           run      : ${{ github.run_number }}
+          rootfs   : ${{ inputs.rootfs_size }} ext4，label=rootfs
+          root 密码 : ${{ inputs.root_password }}（串口 / SSH 直登）
+          eth0 MAC : ${{ inputs.mac_addr }}（写在 dtb 的 local-mac-address 里）
           开关     : mali400=${{ inputs.mali400 }} hantro=${{ inputs.hantro }} hdmi_stable=${{ inputs.hdmi_stable }}
           cpu      : cpu_max_mhz=${{ inputs.cpu_max_mhz }} cpu_governor=${{ inputs.cpu_governor }}
           版本口径 : 性能版=performance，省电版=powersave（板上可改 /etc/cpu-governor.conf 随时切）
+          apt 源   : ubuntu=${{ inputs.ubuntu_mirror }} / debian=${{ inputs.debian_mirror }}
           boot.img : 纯内核 + dtb（无 ramdisk）
-          rootfs.img: Ubuntu Base 22.04 armhf，2GB ext4，label=rootfs
+          rootfs.img: ${{ matrix.distro }} ${{ matrix.version }}，${{ inputs.rootfs_size }} ext4，label=rootfs
+          dtb      : ${BOARD_DTB}（单独一份，便于核对/替换）
           刷写     : boot.img → boot 分区；rootfs.img → rootfs 分区；loader 用 parameter.txt
           EOF
           ls -l out/
-          # 包名带上档位与策略，性能版/省电版两套包一眼能分开
-          TAG="${{ inputs.cpu_max_mhz }}-${{ inputs.cpu_governor }}"
+          # 包名带上发行版、档位与策略，多套包一眼能分开
+          TAG="${{ matrix.tag }}-${{ inputs.cpu_max_mhz }}-${{ inputs.cpu_governor }}"
           cd out && zip -qr "../rk3188-linux-${TAG}.zip" . && cd ..
           ls -l "rk3188-linux-${TAG}.zip"
           echo "PKG=rk3188-linux-${TAG}.zip" >> "$GITHUB_ENV"
@@ -414,8 +678,8 @@ jobs:
         run: |
           set -euo pipefail
           cd "$GITHUB_WORKSPACE"
-          TAG="rk3188-${{ inputs.cpu_max_mhz }}-${{ inputs.cpu_governor }}-r${{ github.run_number }}"
-          ASSET="rk3188-linux-${{ inputs.cpu_max_mhz }}-${{ inputs.cpu_governor }}.zip"
+          TAG="rk3188-${{ matrix.tag }}-${{ inputs.cpu_max_mhz }}-${{ inputs.cpu_governor }}-r${{ github.run_number }}"
+          ASSET="$PKG"
 
           test -s "$ASSET" || { echo "❌ 找不到产物 $ASSET"; exit 1; }
 
@@ -427,14 +691,18 @@ jobs:
 
           gh release create "$TAG" "$ASSET" \
             --target "$GITHUB_SHA" \
-            --title "RK3188 ${{ inputs.cpu_max_mhz }} / ${{ inputs.cpu_governor }} #${{ github.run_number }}" \
+            --title "RK3188 ${{ matrix.tag }} / ${{ inputs.cpu_max_mhz }} / ${{ inputs.cpu_governor }} #${{ github.run_number }}" \
             --notes-file RELEASE_NOTES.md
 
-          gh release view "$TAG" --json url,tagName -q '"✅ " + .tagName + "  " + .url"'
+          # 只取一个字段，别把带表情的 jq 拼接串塞进 -q（v8 就炸在这：
+          # 引号没闭合 → failed to parse jq expression / unterminated string literal）
+          URL=$(gh release view "$TAG" --json url -q '.url')
+          echo "✅ 已发布：$TAG"
+          echo "   $URL"
 
       - name: 上传产物
         uses: actions/upload-artifact@v4
         with:
-          name: rk3188-linux-${{ inputs.cpu_max_mhz }}-${{ inputs.cpu_governor }}-${{ github.run_number }}
-          path: rk3188-linux-${{ inputs.cpu_max_mhz }}-${{ inputs.cpu_governor }}.zip
+          name: rk3188-linux-${{ matrix.tag }}-${{ inputs.cpu_max_mhz }}-${{ inputs.cpu_governor }}-r${{ github.run_number }}
+          path: rk3188-linux-${{ matrix.tag }}-${{ inputs.cpu_max_mhz }}-${{ inputs.cpu_governor }}.zip
           if-no-files-found: error
