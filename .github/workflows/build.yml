@@ -364,13 +364,16 @@ jobs:
         if [ "${ENABLE_HANTRO}" = "yes" ]; then
           sed -i \
             -e 's|^# CONFIG_VIDEO_HANTRO is not set$|CONFIG_VIDEO_HANTRO=m|' \
-            -e 's|^# CONFIG_VIDEO_HANTRO_ROCKCHIP is not set$|CONFIG_VIDEO_HANTRO_ROCKCHIP=m|' \
+            -e 's|^# CONFIG_VIDEO_HANTRO_ROCKCHIP is not set$|CONFIG_VIDEO_HANTRO_ROCKCHIP=y|' \
             "$DEFCFG"
           grep -q '^CONFIG_VIDEO_HANTRO=m$' "$DEFCFG" \
             || { echo "❌ defconfig 里找不到 '# CONFIG_VIDEO_HANTRO is not set'"; exit 1; }
-          grep -q '^CONFIG_VIDEO_HANTRO_ROCKCHIP=m$' "$DEFCFG" \
+          # _ROCKCHIP 在 6.12 是 bool（drivers/media/platform/verisilicon/Kconfig，
+          # 只有 y/n，没有 m）。上一版这里写成 =m，kconfig 认不出来直接丢，
+          # .config 里就查不到它 —— 现在固定 =y。
+          grep -q '^CONFIG_VIDEO_HANTRO_ROCKCHIP=y$' "$DEFCFG" \
             || { echo "❌ defconfig 里找不到 '# CONFIG_VIDEO_HANTRO_ROCKCHIP is not set'"; exit 1; }
-          echo "  + ${DEFCFG}: CONFIG_VIDEO_HANTRO=m / CONFIG_VIDEO_HANTRO_ROCKCHIP=m"
+          echo "  + ${DEFCFG}: CONFIG_VIDEO_HANTRO=m / CONFIG_VIDEO_HANTRO_ROCKCHIP=y"
         fi
 
         make ARCH="${ARCH}" CROSS_COMPILE="${CROSS_COMPILE}" rk3188_defconfig
@@ -535,15 +538,17 @@ jobs:
         if [ "${ENABLE_HANTRO}" = "yes" ]; then
           grep -q "^CONFIG_VIDEO_HANTRO=m" .config \
             || { echo "❌ CONFIG_VIDEO_HANTRO 没进 .config"; exit 1; }
-          grep -q "^CONFIG_VIDEO_HANTRO_ROCKCHIP=m" .config \
-            || { echo "❌ CONFIG_VIDEO_HANTRO_ROCKCHIP 没进 .config"; exit 1; }
+          grep -q "^CONFIG_VIDEO_HANTRO_ROCKCHIP=y" .config \
+            || { echo "❌ CONFIG_VIDEO_HANTRO_ROCKCHIP 没进 .config（6.12 里它是 bool，只能 =y）"; exit 1; }
           grep -q "^CONFIG_MODULES=y" .config \
             || { echo "❌ 硬解要 =m，但 CONFIG_MODULES 没开，模块编不出来"; exit 1; }
-          echo "  ✅ CONFIG_VIDEO_HANTRO(_ROCKCHIP)=m（硬解模块侧就绪）"
+          echo "  ✅ CONFIG_VIDEO_HANTRO=m + CONFIG_VIDEO_HANTRO_ROCKCHIP=y（硬解模块侧就绪）"
         else
-          if grep -q "^CONFIG_VIDEO_HANTRO=m" .config; then
-            echo "❌ hantro=no，但 .config 里仍有 CONFIG_VIDEO_HANTRO=m"; exit 1
-          fi
+          for sym in CONFIG_VIDEO_HANTRO CONFIG_VIDEO_HANTRO_ROCKCHIP; do
+            if grep -qE "^${sym}=(y|m)" .config; then
+              echo "❌ hantro=no，但 .config 里仍有 ${sym}"; exit 1
+            fi
+          done
           echo "  ✅ hantro=no：.config 里没有 CONFIG_VIDEO_HANTRO（与基线一致）"
         fi
 
