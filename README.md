@@ -28,7 +28,7 @@ docs/原厂加载顺序.md          原厂 TTL 跑马的驱动顺序 → 本树�
 docs/性能与内存优化.md        每一项调优的取值、理由、怎么撤
 ```
 
-## 四个用户自选项（编译前在 Actions 页面勾选）
+## 五个用户自选项（编译前在 Actions 页面勾选）
 
 | 开关 | 默认 | 作用 | 实现方式 |
 |---|---|---|---|
@@ -84,6 +84,22 @@ Actions → `rk3188-linux` → Run workflow，勾选五个开关，等 20~40 分
 
 两套对照的最省事打法：同样的 mali400/hantro/hdmi_stable，只改 `cpu_governor` 跑两次，
 产物文件名自带 `-performance` / `-powersave`，刷完 `cat /etc/rk3188-build` 可核对。
+
+## 产物在哪（Artifacts 与 Releases 都有）
+
+一次成功构建会产出两处同样内容的 zip：
+
+| 位置 | 名称 | 能留多久 |
+|---|---|---|
+| Actions → 本次 run 页面底部 Artifacts | `rk3188-linux-<档位>-<策略>-<run编号>` | 默认 90 天后过期 |
+| 仓库 **Releases** 页 | tag `rk3188-<档位>-<策略>-r<run编号>` | 永久 |
+
+Releases 的说明正文就是包内那份 `构建说明.txt` 再加 `sha256 / 大小 / commit`，
+落地后可以 `sha256sum rk3188-linux-<档位>-<策略>.zip` 跟页面上的值对比，确认没下坏。
+
+同一个 run 重跑（Re-run）会先删掉同名 release 再重建，不会因资产重名失败。
+新建的 release 默认会被 GitHub 标成 latest，手上只会有一套包时正好；
+同时挂多档位对照包时，想要哪一套当"推荐版"在页面上手动点一下即可。
 
 ## 刷写
 

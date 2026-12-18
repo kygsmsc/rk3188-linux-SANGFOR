@@ -1,5 +1,8 @@
-规范版 v6
+规范版 v8
 kernel 6.12.117 / Ubuntu Base 22.04.5 armhf
-修正 boot.img 头部校验：v0 头是 magic[8] + 8 个 u32（up v5 包里仍是 7 字段写法，会 ValueError）
-校验脚本用合成 boot.img 正反两例实测通过
+v6: boot.img 头部校验改 8 字段
+v7: rootfs label 自检改 e2label + debugfs 关键文件检查
+v8: 构建成功后自动发布到仓库 Releases（tag rk3188-<档位>-<策略>-r<run>），
+    说明正文含 sha256/大小/commit；同名 release 重跑先删再建
+    job 加 permissions: contents: write
 2026-12-18
