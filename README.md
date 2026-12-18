@@ -134,6 +134,44 @@ DISTRO=debian DEBIAN_SUITE=bookworm DEBIAN_SNAPSHOT=20261217_05:34 \
 ```
 
 它打印解析出的包名、落地文件、sha256 结果，最后断言包类型可识别（`gz` / `xz`）。
+
+### 包清单为什么分两组
+
+`apt-get install a b c` 里只要有一个包名在索引里查不到，整条命令就失败、一个都不装。所以清单拆成：
+
+- **核心 9 个**（systemd / systemd-sysv / dbus / udev / kmod / python3 / procps / util-linux / e2fsprogs / ca-certificates）：缺一个这镜像就没意义，失败重试一次再退出。
+- **工具 15 个**（openssh-server / sudo / iproute2 / net-tools / ethtool / alsa-utils / i2c-tools / gpiod …）：先整批装，整批失败就逐个装，缺哪个告警跳过。
+
+起因是 `systemd-resolved`：**jammy 里它还不是独立包**。它不是"armhf 没有"，是 22.04 整个版本都没拆包——`systemd_249.11-0ubuntu3_armhf.deb` 里就带着 `/lib/systemd/systemd-resolved` 和 `systemd-resolved.service`，到 24.04（noble）才拆出来单独发布。所以 jammy 的 amd64 / arm64 / armhf 三份索引里都搜不到这个包名，**换官方源也没用**（ports.ubuntu.com 的 `Packages.xz` 与镜像站的 sha256 完全一致）。而 `ubuntu-base` 又把这几个文件裁掉了，于是"systemd 已装、resolved 不存在"。它原来和 systemd 写在同一条命令里，于是「`E: Unable to locate package systemd-resolved`」把整个基础包安装拖挂。所以本版**不再尝试装它**，DNS 改用归档基线（`-开关版`）那套做法：自己维护 `/etc/resolv.conf`。
+
+### DNS 是怎么落的（沿用归档基线方案）
+
+`systemd-networkd` 收到 DHCP 的 option 6 之后，并不会自己写 `/etc/resolv.conf` —— 它是通过 D-Bus 调 `org.freedesktop.resolve1` 的 `SetLinkDNS` 把 DNS **交给 resolved**（jammy 的 `systemd-networkd` 二进制里就写着这些接口名）。没有 resolved，这一步断在半路，DNS 拿得到、用不上。
+
+归档基线当年是自己跑 `dhclient`，成功就保留它写的 `nameserver`，失败才落公共 DNS。本版保留这个口径，只把"谁去取"换成 networkd：
+
+| 组件 | 作用 |
+| --- | --- |
+| `20-wired.network` 里的 `[DHCPv4] UseDNS=yes` | 让 networkd 把 DHCP 的 DNS 记进 `/run/systemd/netif/links/<idx>` 的 `DNS=` 行 |
+| `/usr/local/sbin/dns-sync.sh` | 解析那一行，写成 `/etc/resolv.conf`；一个都没拿到就写公共 DNS |
+| `rk3188-dns-sync.timer` | 开机 5 秒后跑一次，之后每 30 秒一次（本板 link up 约 30 秒，第二轮就能拿到） |
+
+两个细节：脚本**只在内容变化时写盘**（eMMC 写一次少一次）；`/etc/resolv.conf` 必须是普通文件，审计会拦住任何指向 `stub-resolv.conf` 的符号链接——那种链接一旦 resolved 没起，DNS 立刻全断。
+
+开机时的兜底：镜像里先写死 `223.5.5.5 / 119.29.29.29`，保证没网也能解析；DHCP 一成功就被真实 DNS 覆盖，路由器给的 `xxx.lan`、管理页域名都能解析了。
+
+**这一步必须在所有 apt 操作做完之后**——chroot 里没有 DNS 服务在跑，提前改成链接会让后面装 openssh 等包失去 DNS。
+
+四个目标索引的实际核对结果：
+
+| 目标 | 包清单 |
+| --- | --- |
+| Ubuntu 22.04 jammy armhf | 32 个包里只缺 `systemd-resolved`（jammy 未拆包，见上），其余全在 |
+| Ubuntu 24.04 noble armhf | 全在，但 `gpiod` / `kmscube` / `mesa-utils` 在 **universe**（源已写四个组件） |
+| Debian bookworm armhf | 33 个全在，含 `systemd-resolved` 与 `kmscube` |
+| Debian trixie armhf | 全在 |
+
+
 早先 CI 首跑就红的两条日志，都是这一层没走对，跑一遍预检就能提前拦住：
 
 | 现象 | 真实原因 |
@@ -143,6 +181,14 @@ DISTRO=debian DEBIAN_SUITE=bookworm DEBIAN_SNAPSHOT=20261217_05:34 \
 
 两条规则现在写死在代码里：**下载一律 `wget -O <绝对路径>`**，**给调用者传值的变量不许在子 shell 里赋值**。
 预检也是真下载（Ubuntu 27MB / Debian 79MB），缓存在 `cache/` 下，第二次跑零下载。
+
+### 基础镜像自带的 /root/.ssh
+
+Debian 的 LXC rootfs 里带一个 `/root/.ssh`（镜像构建方塞的公钥）。发货前审计要求
+`/root` 只有 `.bashrc` / `.profile` / `.bash_logout` 三个骨架文件，所以构建时会把这个
+目录删掉——无人值守设备不该留别人的公钥入口。删除在 `3b` 段（两个发行版都过一遍），
+日志里能看到「删除基础镜像自带的 /root/.ssh」。要免密登录就开机后自己 `ssh-copy-id`，
+别指望镜像里带着。
 
 ## 构建
 

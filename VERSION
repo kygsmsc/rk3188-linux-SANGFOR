@@ -1,4 +1,4 @@
-规范版 v11
+规范版 v14
 kernel 6.12.117（页面可改）/ Ubuntu Base 22.04.5 或 Debian bookworm armhf
 v6: boot.img 头部校验改 8 字段
 v7: rootfs label 自检改 e2label + debugfs 关键文件检查
@@ -26,4 +26,46 @@ v11: 修 CI 首跑即红：fetch_ubuntu_base 原来用 ( cd ... ) 子 shell 包�
      去找，sha256sum 直接报 No such file；顺带把 ( cd ... ) 子 shell 整段拆掉，
      改全绝对路径（$CACHE_DIR/$BASE_TARBALL），坏缓存自动识别删除重下，
      主站取不到 SHA256SUMS 时自动换 CDN 节点，清单下载加重试
+v12: 修基础包整条失败。Ubuntu 22.04（jammy）里 systemd-resolved 还不是独立包：
+     jammy/main、jammy-updates/main、jammy/universe 三处 Packages 都没有这个包名，
+     而且 amd64 / arm64 的索引里同样没有 —— 真正的理由是 jammy 时代 resolved 还在
+     systemd 主包里（systemd_249.11-0ubuntu3_armhf.deb 内含 /lib/systemd/systemd-resolved
+     与 systemd-resolved.service），拆包是 noble（24.04）才做的。ubuntu-base 又把
+     这几个文件裁掉了，于是"systemd 装了、resolved 却不在"。换源无效：官方
+     ports.ubuntu.com 的 Packages.xz 与国内镜像 sha256 逐字节相同。而 apt 的规矩是"命令里有一个
+     包名解析不了，整条 install 就失败"，它和 systemd 写在同一条命令里，结果连
+     systemd 都没装进去，直接 exit 1。
+     改法：包清单拆两组 —— 核心 9 个（systemd/systemd-sysv/dbus/udev/kmod/python3/
+     procps/util-linux/e2fsprogs/ca-certificates）一次装、失败重试再 die；工具 15 个
+     先整批、失败逐个装，缺哪个告警跳过；systemd-resolved 单独试装，缺席就降级为
+     静态 resolv.conf（223.5.5.5 / 119.29.29.29）。
+     另修 /etc/resolv.conf：之前是构建机的原样带走（runner 上常是 127.0.0.53 或云厂商
+     内网 DNS），板上必然解析不了；改为收尾定稿 —— 有 resolved 软链 stub-resolv.conf，
+     没有就写静态 DNS。
+     四个目标索引逐个核过：jammy armhf 32 个包只缺 systemd-resolved；bookworm armhf
+     33 个全在；trixie armhf 全在；noble armhf 的 gpiod/kmscube/mesa-utils 在 universe
+     （源写 main restricted universe multiverse 四个组件即可）。
+     再修 /root 审计：Debian 的 LXC 基础包里自带 /root/.ssh，发货审计判「/root 非标准」
+     直接拦下。3b 段加一步 —— 该目录存在就删（无人值守设备不需要 root 公钥入口，
+     何况里面是镜像构建方的 key），审计规则不变、仍然只放行 .bashrc/.profile/.bash_logout。
+     顺手在日志首行打脚本版本与 sha256，CI 上一眼能确认跑的是哪一版（此前两次排查都
+     碰上是旧包在跑）。
 2026-12-18
+v13: 给 systemd-resolved 加存在性探测（apt-cache show 成功才装），日志不再出现
+     "E: Unable to locate package systemd-resolved" 这种噪音——jammy 上它注定失败，
+     留着只会把人往"源坏了/镜像不同步"带。注释与 README 同时更正口径：不是
+     "armhf 缺这个包"，而是 "jammy 没拆包，resolved 在 systemd 主包里，base 被裁掉"。
+2026-12-18
+v14: DNS 改按归档基线（-开关版）的路子，不再依赖 systemd-resolved：
+     · 第 2 段不再尝试装它（jammy 无此独立包，日志里那行 E: 彻底消失）
+     · 第 5 段 networkd 加 [DHCPv4] UseDNS=yes；systemd-resolved 若存在则 mask
+     · 新增 /usr/local/sbin/dns-sync.sh + rk3188-dns-sync.service/.timer：
+       从 /run/systemd/netif/links/<idx> 的 DNS= 行取 DHCP 下发的 DNS 写
+       /etc/resolv.conf，拿不到就落公共 DNS；内容不变不写盘（省 eMMC）；
+       开机 5 秒起跑，之后每 30 秒一次（本板 link up 约 30 秒）
+     · 第 19 段 resolv.conf 一律写公共 DNS 兜底（普通文件，不再做 stub 软链）
+     · 审计新增三项：dns-sync.sh / service / timer 必须存在、
+       resolv.conf 不许是符号链接、resolv.conf 里必须有 nameserver
+     · 修审计自身的静默退出：BAD=$(find ...) 在 /root 不存在时返回非 0，
+       set -e 会让整个构建无提示退出；改为先判目录再 find，并兜 || true
+2026-12-19

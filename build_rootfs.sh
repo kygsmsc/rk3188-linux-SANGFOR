@@ -313,16 +313,36 @@ audit_rootfs() {
   done
   [ -e "$MNT/usr/bin/qemu-arm-static" ] && { echo "❌ 仿真器留在 /usr/bin"; FAIL=1; }
   # /root 只允许骨架文件
-  local BAD
-  BAD=$($SUDO find "$MNT/root" -mindepth 1 -maxdepth 1 \
-        ! -name '.bashrc' ! -name '.profile' ! -name '.bash_logout' 2>/dev/null)
-  [ -n "$BAD" ] && { echo "❌ /root 非标准："; echo "$BAD"; FAIL=1; }
+  # 注意 find 在目录不存在时返回非 0，而它是命令替换（赋值）的一部分 ——
+  # set -e 会因此让整个构建静默退出（没有 ❌ 也没有原因）。所以先查目录、
+  # 再给 find 兜 `|| true`。
+  local BAD=""
+  if [ ! -d "$MNT/root" ]; then
+    echo "❌ 缺 /root 目录"
+    FAIL=1
+  else
+    BAD=$($SUDO find "$MNT/root" -mindepth 1 -maxdepth 1 \
+          ! -name '.bashrc' ! -name '.profile' ! -name '.bash_logout' 2>/dev/null || true)
+  fi
+  [ -n "$BAD" ] && {
+    echo "❌ /root 非标准（只允许 .bashrc/.profile/.bash_logout）："
+    echo "$BAD"
+    echo "   基础镜像带来的 /root/.ssh 由 3b 段删除；这里还报就是 3b 段没跑到，别放行"
+    FAIL=1
+  }
   # 关键文件必须在
   for f in etc/fstab etc/hostname etc/systemd/system/rk3188-modorder.service \
            usr/local/sbin/zram-swap.sh usr/local/sbin/irq-affinity.sh \
-           usr/local/sbin/cpu-governor.sh etc/sysctl.d/99-lowmem.conf; do
+           usr/local/sbin/cpu-governor.sh etc/sysctl.d/99-lowmem.conf \
+           usr/local/sbin/dns-sync.sh etc/systemd/system/rk3188-dns-sync.service \
+           etc/systemd/system/rk3188-dns-sync.timer; do
     [ -e "$MNT/$f" ] || { echo "❌ 缺 /$f"; FAIL=1; }
   done
+  if [ -L "$MNT/etc/resolv.conf" ]; then
+    echo "❌ /etc/resolv.conf 是符号链接（应是由 dns-sync 维护的普通文件）"
+    FAIL=1
+  fi
+  grep -q '^nameserver' "$MNT/etc/resolv.conf" 2>/dev/null || { echo "❌ /etc/resolv.conf 里没有 nameserver"; FAIL=1; }
   grep -q '^/dev/mmcblk1p1' "$MNT/etc/fstab" || { echo "❌ fstab 根分区不是 mmcblk1p1"; FAIL=1; }
   grep -q '^MALLOC_ARENA_MAX=' "$MNT/etc/environment" || { echo "❌ MALLOC_ARENA_MAX 没写进 /etc/environment"; FAIL=1; }
   [ "$FAIL" = 0 ] || die "审计未通过"
@@ -457,20 +477,45 @@ fi
 # 刻意不装：NetworkManager / ifupdown（走 systemd-networkd，省 ~20MB RSS 与一堆常驻进程）
 #           rsyslog（与 journald 重复，还双写一份到 eMMC）
 #           bash-completion（无人值守设备用不上）
-PKGS="systemd systemd-sysv dbus udev kmod python3 procps util-linux \
-      e2fsprogs ca-certificates openssh-server sudo \
-      iproute2 iputils-ping ethtool net-tools wget curl vim-tiny less \
-      locales tzdata usbutils alsa-utils i2c-tools gpiod systemd-resolved"
-# 基础包必须装上：缺 systemd 就是废镜像，所以失败要重试一次再报错退出，
+# 分两组。apt 的规矩是"命令里有一个包名解析不了，整条 install 就失败"，
+# 所以"缺了就开不了机"的和"少了只是不方便"的不能混在一条命令里 ——
+# 之前 systemd-resolved 跟 systemd 混在一起，Ubuntu 22.04 armhf 没这个包，
+# 结果连 systemd 都没装进去，整轮构建白跑。
+# 核心（这九个缺任何一个这个镜像就没意义）
+PKGS_CORE="systemd systemd-sysv dbus udev kmod python3 procps util-linux \
+           e2fsprogs ca-certificates"
+# 工具（少一个告警跳过，不拖垮构建）
+PKGS_TOOLS="openssh-server sudo iproute2 iputils-ping ethtool net-tools \
+            wget curl vim-tiny less locales tzdata usbutils alsa-utils \
+            i2c-tools gpiod"
+
+# 核心包必须装上：缺 systemd 就是废镜像，所以失败要重试一次再报错退出，
 # 不能一路"警告"下去最后出一个装不进包的空壳。
-if ! run apt-get install -y -qq --no-install-recommends $PKGS; then
-  echo "  ⚠️ 基础包没装全，刷新索引再试一次（${DISTRO} ${CODENAME}）"
+if ! run apt-get install -y -qq --no-install-recommends $PKGS_CORE; then
+  echo "  ⚠️ 核心包装不全，刷新索引再试一次（${DISTRO} ${CODENAME}）"
   run apt-get update -qq || true
-  run apt-get install -y -qq --no-install-recommends $PKGS || {
-    echo "❌ 基础包装不上：${DISTRO} 的源无法提供 systemd 等必需包（查 *_mirror 与网络）"
+  run apt-get install -y -qq --no-install-recommends $PKGS_CORE || {
+    echo "❌ 核心包装不上：${DISTRO} 的源连 systemd 都给不了（查 *_mirror 与网络）"
     exit 1
   }
 fi
+
+# 工具包先整批装（正常情况一次搞定），整批失败就逐个装 —— 典型原因是某个包
+# 这个源/架构里没有（noble 的 gpiod、kmscube 在 universe，只镜像 main 的源就会缺）。
+if ! run apt-get install -y -qq --no-install-recommends $PKGS_TOOLS; then
+  echo "  ⚠️ 工具包整批装失败，改为逐个装（缺哪个跳过哪个）"
+  for p in $PKGS_TOOLS; do
+    run apt-get install -y -qq --no-install-recommends "$p" \
+      || echo "  ⚠️ $p 没装上（这个源/架构没有，跳过）"
+  done
+fi
+
+# 这里不装 systemd-resolved。jammy 里它不是独立包（在 systemd 主包里，被 base 裁掉），
+# noble 才有；Debian 有包但按本项目口径也不用它。
+# 口径沿用归档基线（-开关版）：DNS 由我们自己的 dns-sync 保证 —— 从 networkd 的
+# 链路状态里读 DHCP 下发的 DNS 写进 /etc/resolv.conf，没拿到就落公共 DNS。
+# 好处是行为在 jammy / noble / bookworm / trixie 上完全一致，不依赖某个包存在与否。
+echo "  → DNS 走 dns-sync（不依赖 systemd-resolved）"
 
 echo "===== 3. Mali-400 用户态（INSTALL_MESA=${INSTALL_MESA}）====="
 # 内核 lima 只给 /dev/dri/renderD128，真正画图要靠 Mesa 的 lima_dri.so，
@@ -513,6 +558,14 @@ else
   echo "  → Ubuntu Base 本就不带这些，跳过"
 fi
 
+# 基础镜像自带的 /root/.ssh：Debian 的 LXC 包里就有一个（里面可能带构建方的公钥）。
+# 无人值守设备不需要 root 的公钥入口 —— 留着是后门，删掉。审计段要求 /root 只有
+# .bashrc/.profile/.bash_logout 三个骨架文件，这里不删后面必报「/root 非标准」。
+if [ -e "$R/root/.ssh" ]; then
+  echo "  → 删除基础镜像自带的 /root/.ssh（避免陌生公钥留在机器上）"
+  run rm -rf "$R/root/.ssh"
+fi
+
 echo "===== 4. 串口与登录 ====="
 # 注意：干跑时不能写成 `printf ... | run chpasswd`。dry 的 run 只回显、不读 stdin，
 # printf 一写就 EPIPE（SIGPIPE 141），加上 set -o pipefail 会把整个干跑打断。
@@ -527,18 +580,17 @@ run systemctl enable getty@tty1.service
 ln -sf /usr/share/zoneinfo/"$TIMEZONE" "$E/localtime" 2>/dev/null || true
 
 echo "===== 5. 网络（systemd-networkd + DHCP）====="
-mkdir -p "$R/etc/systemd/network" "$R/etc/systemd/resolved.conf.d"
+mkdir -p "$R/etc/systemd/network"
 cat > "$R/etc/systemd/network/20-wired.network" <<'EOF'
 [Match]
 Name=eth0
 
 [Network]
 DHCP=yes
-EOF
-cat > "$R/etc/systemd/resolved.conf.d/20-small.conf" <<'EOF'
-[Resolve]
-# 1GB 机器不做本地缓存池，省几 MB；DNS 交给上游
-Cache=no
+
+[DHCPv4]
+# 明确要 DHCP 下发的 DNS：networkd 会把它记进 /run/systemd/netif/links/<idx> 的 DNS= 行
+UseDNS=yes
 EOF
 run systemctl enable systemd-networkd.service
 # Debian 的 LXC 基础包里常带 ifupdown（networking.service）。两套网管同时上会各自
@@ -549,15 +601,89 @@ if [ -e "$R/lib/systemd/system/networking.service" ] || \
   run systemctl disable networking.service >/dev/null 2>&1 || true
   run systemctl mask    networking.service >/dev/null 2>&1 || true
 fi
-# resolved 是独立包：Debian 某些最小 rootfs 里不装它，缺了 enable 会报失败把构建打断，
-# 所以先看单元文件在不在，再决定启用不启用。
-if [ -e "$R/lib/systemd/system/systemd-resolved.service" ] || \
-   [ -e "$R/usr/lib/systemd/system/systemd-resolved.service" ]; then
-  run systemctl enable systemd-resolved.service
-else
-  echo "  ⚠️ 没有 systemd-resolved，DNS 只走 networkd（不影响开机与 SSH）"
-  rm -f "$R/etc/systemd/resolved.conf.d/20-small.conf"
+# 不用 systemd-resolved（理由见第 2 段）。它要是本来就装着并 enable 了，
+# /etc/resolv.conf 可能被指到它的 stub，而它一旦不起 DNS 就全断 —— 直接 mask 掉。
+for _u in systemd-resolved.service; do
+  if [ -e "$R/lib/systemd/system/$_u" ] || [ -e "$R/usr/lib/systemd/system/$_u" ]; then
+    run systemctl mask "$_u" >/dev/null 2>&1 || true
+    echo "  → mask $_u（DNS 交给 dns-sync）"
+  fi
+done
+rm -rf "$R/etc/systemd/resolved.conf.d" 2>/dev/null || true
+
+# ---- DNS 落地：把 DHCP 下发的 DNS 写进 /etc/resolv.conf ----
+# 归档基线（-开关版）就是这么干的：自己跑 dhclient、成功就保留它写的 nameserver，
+# 失败才落公共 DNS。这里换成 systemd-networkd 的等价物 —— 不去抢地址分配，
+# 只读它已经拿到的结果（/run/systemd/netif/links/<idx> 的 DNS= 行，空格分隔）。
+cat > "$SH/dns-sync.sh" <<'EOF'
+#!/bin/sh
+# 把 systemd-networkd 从 DHCP 学到的 DNS 同步进 /etc/resolv.conf。
+# 为什么需要它：jammy 没有独立的 systemd-resolved 包，resolved 的文件又被
+# ubuntu-base 裁掉了；而 networkd 自己不写 /etc/resolv.conf（它只会把 DNS
+# 通过 D-Bus 交给 resolved）。没有这一步，DHCP 下发的 DNS 就落不了地，
+# 内网域名（xxx.lan、路由器管理页）解析不了，只剩写死的公共 DNS 可用。
+# 内容没变就不动文件 —— eMMC 写一次少一次。
+PUB1=223.5.5.5
+PUB2=119.29.29.29
+OUT=/etc/resolv.conf
+TMP=/etc/.resolv.conf.dns-sync
+
+list=""
+for f in /run/systemd/netif/links/*; do
+  [ -f "$f" ] || continue
+  for ip in $(sed -n 's/^DNS=//p' "$f" 2>/dev/null); do
+    case " $list " in *" $ip "*) continue ;; esac
+    list="$list $ip"
+  done
+done
+
+{
+  if [ -n "$list" ]; then
+    echo "# dns-sync: DHCP 下发的 DNS（由 systemd-networkd 提供）"
+    for ip in $list; do echo "nameserver $ip"; done
+  else
+    echo "# dns-sync: 没拿到 DHCP DNS，用公共 DNS"
+    echo "nameserver $PUB1"
+    echo "nameserver $PUB2"
+  fi
+  echo "options timeout:2 attempts:2"
+} > "$TMP" 2>/dev/null || exit 0
+
+if [ -f "$OUT" ] && cmp -s "$TMP" "$OUT"; then
+  rm -f "$TMP"
+  exit 0
 fi
+mv -f "$TMP" "$OUT" 2>/dev/null || rm -f "$TMP"
+exit 0
+EOF
+chmod +x "$SH/dns-sync.sh"
+
+cat > "$S/rk3188-dns-sync.service" <<'EOF'
+[Unit]
+Description=rk3188 DNS 同步（DHCP 下发的 DNS 写进 /etc/resolv.conf）
+After=systemd-networkd.service
+Wants=systemd-networkd.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/dns-sync.sh
+EOF
+
+cat > "$S/rk3188-dns-sync.timer" <<'EOF'
+[Unit]
+Description=定期把 DHCP 下发的 DNS 同步到 /etc/resolv.conf
+
+[Timer]
+OnBootSec=5s
+OnUnitActiveSec=30s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target
+EOF
+
+run systemctl enable rk3188-dns-sync.timer
+echo "  → dns-sync 已就位（开机 5 秒后跑，之后每 30 秒一次；内容不变不写盘）"
 
 echo "===== 6. 看门狗 ====="
 # dw_wdt 在 DTS 打开；systemd 每半周期喂狗，30s 没喂就整机复位。
@@ -855,6 +981,18 @@ case "$INSTALL_SSH" in
 esac
 
 echo "===== 19. 收尾 ====="
+# /etc/resolv.conf 定稿。前面为了 chroot 里能 apt，它是从构建机拷进来的，里面可能是
+# 127.0.0.53 或者云厂商内网 DNS —— 原样打进镜像，板子一换网络就解析不了。
+# 这里只写"第一口"的兜底值：保证没网、DHCP 没起来时也能解析。
+# 真值由 rk3188-dns-sync.timer 在开机 5 秒后用 DHCP 下发的 DNS 覆盖（见第 5 段）。
+rm -f "$R/etc/resolv.conf"
+cat > "$R/etc/resolv.conf" <<'EOF'
+# 兜底值；开机后由 rk3188-dns-sync 用 DHCP 下发的 DNS 覆盖
+nameserver 223.5.5.5
+nameserver 119.29.29.29
+options timeout:2 attempts:2
+EOF
+echo "  → resolv.conf 先写公共 DNS 兜底，开机后由 dns-sync 换成 DHCP 下发的"
 run apt-get clean || true
 rm -rf "$R/var/lib/apt/lists"/* 2>/dev/null || true
 rm -f "$R/tmp/build_rootfs.sh" 2>/dev/null || true
@@ -874,6 +1012,7 @@ HANTRO_MOD="${HANTRO_MOD:-no}"
 ETH_MAC="${ETH_MAC:-}"
 
 SELF="$PWD/$(basename "$0")"
+log "脚本 $(head -1 VERSION 2>/dev/null || echo '?')  sha256=$(sha256sum "$SELF" 2>/dev/null | cut -c1-12)"
 log "开始构建 rootfs.img"
 log "distro=${DISTRO} ${DISTRO_VER:-$CODENAME} codename=$CODENAME arch=${UBUNTU_ARCH}"
 log "hostname=${TARGET_HOSTNAME} rootfs=${ROOTFS_SIZE} mesa=${INSTALL_MESA} cpu_max=${CPU_MAX_MHZ:-full} governor=${GOVERNOR}"
