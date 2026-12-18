@@ -90,7 +90,7 @@ on:
         type: boolean
         default: true
       hdmi_stable:
-        description: 'MS7210 输出稳定性修复（0007：CTS 连续两次判稳 + 第二遍掉锁当场补救 + 60s 状态监视）。关掉 = ms7210 与归档基线逐字节一致'
+        description: 'MS7210 输出稳定性修复（0007：CTS 连续两次判稳 + 二遍后 3 次多数判稳 + 最多 4 轮重试并当场断 PHY 补救 + 自检 20s→3s + 60s 状态监视）。关掉 = ms7210 与归档基线逐字节一致'
         required: false
         type: boolean
         default: true
@@ -849,7 +849,7 @@ jobs:
             || { echo "❌ hdmi_stable=yes 但 CTS 连续两次判稳没进 $HDMI_C"; exit 1; }
           grep -q "TX CTS lost after second program" "$HDMI_C" \
             || { echo "❌ hdmi_stable=yes 但第二遍掉锁补救没进 $HDMI_C"; exit 1; }
-          echo "  ✅ 0007 已生效：CTS 连续两次判稳 / 第二遍掉锁当场补救 / 60s 状态监视"
+          echo "  ✅ 0007 已生效：CTS 连续两次判稳 / 二遍后 3 次多数判稳 / 4 轮重试当场补救 / 自检 3s / 60s 状态监视"
         else
           if grep -q "ms7210_watch_work" "$HDMI_C"; then
             echo "❌ hdmi_stable=no，但 $HDMI_C 里出现了 0007 的内容"; exit 1
