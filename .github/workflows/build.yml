@@ -2,7 +2,7 @@ name: rk3188-linux
 
 # =============================================================================
 # RK3188 瘦终端 aDesk-STD-200H-s（WI3310A_V20，4×A9 / 1GB DDR3 / 4GB eMMC）
-# 主线 Linux + Ubuntu / Debian armhf，在线出 boot.img + rootfs.img + dtb
+# 主线 Linux + Ubuntu / Debian armhf，在线出两档 boot.img（1080p60 / 720p60）+ rootfs.img + dtb
 #
 # 流程（按「rk3188 自行编译 linux 刷机包教程」）：
 #   内核源码（kernel.org）→ 3188_defconfig → zImage + dtb → mkbootimg → boot.img
@@ -474,6 +474,62 @@ jobs:
             *) echo "❌ 未知档位 ${{ inputs.cpu_max_mhz }}"; exit 1 ;;
           esac
 
+          # 第二套显示时序：720p60。原厂 TTL 日志 1.03s 有 dclk_lcdc0 = 74250000 >> fps:60，
+          # 说明这块屏原生跑 720p60，1080p60（148.5MHz）是主线这边选的更清晰的一档。
+          # 两档都编出来放进同一个包（boot.img / boot-720p.img），刷哪个由用户决定。
+          # 做法是在板级 DTS 的副本上改数值，不改风向标那份，主 dtb 保持 1080p。
+          D720=arch/arm/boot/dts/rockchip/rk3188-adesk-720p.dts
+          cp "$DST" "$D720"
+          python3 - "$D720" <<'PY' || exit 1
+          import re, sys
+          p = sys.argv[1]
+          s = open(p, encoding='utf-8').read()
+          # 先改带 ms, 前缀的（名字更长、且 ms,hactive 里含 hactive，顺序不能反）
+          ms = [
+              ('ms,pixel-clock', '148500000', '74250000'),
+              ('ms,htotal',      '2200',      '1650'),
+              ('ms,vtotal',      '1125',      '750'),
+              ('ms,hactive',     '1920',      '1280'),
+              ('ms,vactive',     '1080',      '720'),
+              ('ms,hsync-start', '2008',      '1390'),
+              ('ms,hsync-end',   '2052',      '1430'),
+              ('ms,vsync-start', '1084',      '725'),
+              ('ms,vsync-end',   '1089',      '730'),
+          ]
+          for name, old, new in ms:
+              pat = re.compile(r'%s\s*=\s*<%s>\s*;' % (re.escape(name), old))
+              text, n = pat.subn('%s = <%s>;' % (name, new), s)
+              if n != 1:
+                  raise SystemExit('❌ 720p 改写 %s 命中 %d 次（期望 1）' % (name, n))
+              s = text
+          # 再改 panel-timing 里的裸属性名。前面加 (?<![\w,-]) 防止误吃 ms,xxx 的尾巴。
+          plain = [
+              ('clock-frequency', '148500000', '74250000'),
+              ('hactive',        '1920',      '1280'),
+              ('hfront-porch',   '88',        '110'),
+              ('hsync-len',      '44',        '40'),
+              ('hback-porch',    '148',       '220'),
+              ('vactive',        '1080',      '720'),
+              ('vfront-porch',   '4',         '5'),
+              ('vsync-len',      '5',         '5'),
+              ('vback-porch',    '36',        '20'),
+          ]
+          for name, old, new in plain:
+              pat = re.compile(r'(?<![\w,-])%s\s*=\s*<%s>\s*;' % (re.escape(name), old))
+              text, n = pat.subn('%s = <%s>;' % (name, new), s)
+              if n != 1:
+                  raise SystemExit('❌ 720p 改写 %s 命中 %d 次（期望 1）' % (name, n))
+              s = text
+          # CEA-861 VIC 也要跟着换（16=1080p60 → 4=720p60），连注释一起改，
+          # 免得后人在反编译的 dtb 里看到 "VIC 16" 还以为改漏了
+          s, n = re.subn(r'ms,vic\s*=\s*<16>;\s*/\*[^*]*\*/',
+                         'ms,vic = <4>;\t/* CEA-861 VIC 4 = 1280x720p60 */', s)
+          if n != 1:
+              raise SystemExit('❌ 720p 改写 ms,vic 命中 %d 次（期望 1）' % n)
+          open(p, 'w', encoding='utf-8').write(s)
+          print('  ✅ 720p 变体已生成：1280x720@60，dclk=74.25MHz，htotal=1650 vtotal=750')
+          PY
+
       - name: 编内核与板级 dtb
         run: |
           set -euo pipefail
@@ -484,10 +540,11 @@ jobs:
           # 传全路径会被再拼一次前缀，报 No rule to make target
           # 'arch/arm/boot/dts/arch/arm/boot/dts/rockchip/xxx.dtb'。
           make ARCH="${ARCH}" CROSS_COMPILE="${CROSS_COMPILE}" \
-               rockchip/${BOARD_DTB}
+               rockchip/${BOARD_DTB} rockchip/rk3188-adesk-720p.dtb
 
           ls -l arch/arm/boot/zImage
           ls -l arch/arm/boot/dts/rockchip/${BOARD_DTB}
+          ls -l arch/arm/boot/dts/rockchip/rk3188-adesk-720p.dtb
           # 硬解是 =m，必须确认模块真的编出来了（否则板上 /dev/video* 不会出现）
           if [ "${{ inputs.hantro }}" = "true" ]; then
             ls -l drivers/media/platform/verisilicon/hantro-vpu.ko
@@ -520,39 +577,86 @@ jobs:
             1008) grep -q "opp-1200000000" /tmp/board.dts && { echo "❌ 1008 档还留着 1200"; fail=1; } ;;
             full|1608) grep -q "opp-1608000000" /tmp/board.dts || { echo "❌ full 档 1608 不见了"; fail=1; } ;;
           esac
+
+          # 720p dtb：节点要一样齐，时序数值必须真的落到 720p60（74.25MHz / 1650x750）
+          "$DTC" -I dtb -O dts arch/arm/boot/dts/rockchip/rk3188-adesk-720p.dtb > /tmp/board720.dts 2>/dev/null
+          for node in "panel-timing" "hdmi@2b" "gpu@10090000"; do
+            grep -q "$node" /tmp/board720.dts || { echo "❌ 720p dtb 里缺节点 $node"; fail=1; }
+          done
+          python3 - /tmp/board720.dts <<'PY' || fail=1
+          import re, sys
+          s = open(sys.argv[1], encoding='utf-8', errors='replace').read()
+          # dtc 反编译把 cell 打成 0x...，统一换成十进制再比对
+          s = re.sub(r'0x([0-9a-fA-F]+)', lambda m: str(int(m.group(1), 16)), s)
+          need = [
+              ('ms,pixel-clock', '74250000'), ('ms,htotal', '1650'), ('ms,vtotal', '750'),
+              ('ms,hactive', '1280'), ('ms,vactive', '720'),
+              ('ms,hsync-start', '1390'), ('ms,hsync-end', '1430'),
+              ('ms,vsync-start', '725'), ('ms,vsync-end', '730'),
+              ('clock-frequency', '74250000'), ('hfront-porch', '110'),
+              ('hback-porch', '220'), ('vfront-porch', '5'), ('vback-porch', '20'),
+          ]
+          bad = ['%s=%s' % (k, v) for k, v in need
+                 if not re.search(r'%s\s*=\s*<%s>' % (re.escape(k), v), s)]
+          if '148500000' in s:
+              bad.append('残留 148500000')
+          if bad:
+              raise SystemExit('❌ 720p dtb 时序不对：' + ', '.join(bad))
+          print('  ✅ 720p dtb 时序校验通过（dclk=74.25MHz，1650x750）')
+          PY
+
           [ "$fail" = "0" ] || exit 1
           echo "✅ dtb 校验通过（节点齐全、档位与开关一致）"
 
-      - name: 打 boot.img
+      - name: 打 boot.img（1080p60 与 720p60 各一份）
         run: |
           set -euo pipefail
           cd "linux-${KERNEL_VER}"
-          cat arch/arm/boot/zImage arch/arm/boot/dts/rockchip/${BOARD_DTB} > /tmp/zImage-dtb
+          # 内核只编一次，两个 dtb 分别拼在 zImage 后面 → 两个 boot.img。
+          # 这样两档显示共用一份内核，只换附加的设备树，刷机时按需选 boot.img。
+          cat arch/arm/boot/zImage arch/arm/boot/dts/rockchip/${BOARD_DTB}            > /tmp/zImage-dtb-1080p
+          cat arch/arm/boot/zImage arch/arm/boot/dts/rockchip/rk3188-adesk-720p.dtb  > /tmp/zImage-dtb-720p
 
           cd "$GITHUB_WORKSPACE"
-          git clone --depth 1 https://github.com/neo-technologies/rockchip-mkbootimg.git mkbootimg-src
+          # GitHub 托管 runner 的出口偶尔瞬断（典型：Failed to connect to github.com
+          # port 443 after 48 ms: Connection refused）。checkout 动作自带重试，
+          # 这里这条裸 git clone 没有，所以自己补三次退避重试。
+          for i in 1 2 3; do
+            if git clone --depth 1 https://github.com/neo-technologies/rockchip-mkbootimg.git mkbootimg-src; then
+              break
+            fi
+            echo "⚠️ 拉取 rockchip-mkbootimg 第 $i 次失败，10 秒后重试"
+            rm -rf mkbootimg-src
+            sleep 10
+          done
+          [ -f mkbootimg-src/Makefile ] || { echo "❌ 三次都拉不到 rockchip-mkbootimg（GitHub 网络问题，重跑即可）"; exit 1; }
           make -C mkbootimg-src
           mkdir -p out
-          ./mkbootimg-src/mkbootimg --kernel /tmp/zImage-dtb -o out/boot.img
+          ./mkbootimg-src/mkbootimg --kernel /tmp/zImage-dtb-1080p -o out/boot.img
+          ./mkbootimg-src/mkbootimg --kernel /tmp/zImage-dtb-720p  -o out/boot-720p.img
 
-          ls -l out/boot.img
-          # ANDROID! 魔数：前 8 字节是纯 ASCII，直接比字符串，不用 grep 去啃二进制
-          [ "$(head -c 8 out/boot.img)" = "ANDROID!" ] || { echo "❌ boot.img 魔数不对"; exit 1; }
-          python3 - <<'PY'
-          import struct
-          b=open("out/boot.img","rb").read()
-          ksz=open("/tmp/zImage-dtb","rb").read()
+          for PAIR in "out/boot.img:/tmp/zImage-dtb-1080p" "out/boot-720p.img:/tmp/zImage-dtb-720p"; do
+            IMG="${PAIR%%:*}"; KSBLOB="${PAIR##*:}"
+            ls -l "$IMG"
+            # ANDROID! 魔数：前 8 字节是纯 ASCII，直接比字符串，不用 grep 去啃二进制
+            [ "$(head -c 8 "$IMG")" = "ANDROID!" ] || { echo "❌ $IMG 魔数不对"; exit 1; }
+            python3 - "$IMG" "$KSBLOB" <<'PY'
+          import struct, sys
+          img, kd = sys.argv[1], sys.argv[2]
+          b = open(img, "rb").read()
+          ksz = open(kd, "rb").read()
           # 老式 Android boot image v0 头：magic[8] 之后是 8 个 32 位字段
           # kernel_size, kernel_addr, ramdisk_size, ramdisk_addr,
           # second_size, second_addr, tags_addr, page_size
           (ksize,kaddr,rsize,raddr,ssize,saddr,tags,page)=struct.unpack("<8I", b[8:40])
-          print(f"boot.img={len(b)} 字节  kernel={ksize} ramdisk={rsize} second={ssize} page={page}")
+          print(f"{img}: {len(b)} 字节  kernel={ksize} ramdisk={rsize} second={ssize} page={page}")
           assert b[0:8]==b"ANDROID!", "魔数不是 ANDROID!"
           assert rsize==0, "boot.img 里不该有 ramdisk（本方案纯内核 + dtb）"
           assert page in (2048,4096,8192,16384), f"page size 异常: {page}"
-          assert ksize==len(ksz), f"kernel 字段 {ksize} 与 zImage-dtb {len(ksz)} 不一致"
-          print("✅ boot.img 结构校验通过")
+          assert ksize==len(ksz), f"kernel 字段 {ksize} 与输入 {len(ksz)} 不一致"
+          print("✅ 结构校验通过")
           PY
+          done
 
       - name: 建 rootfs.img（build_rootfs.sh 单文件：公用层 + --inner chroot 配置）
         run: |
@@ -626,8 +730,10 @@ jobs:
           cd "$GITHUB_WORKSPACE"
           cp -r flash/* out/
           cp README.md out/
-          # 板级 dtb 也放进包里：手里有 dtb 才能单换设备树、或用 dtc 反编译核对节点
-          cp "linux-${KERNEL_VER}/arch/arm/boot/dts/rockchip/${BOARD_DTB}" out/
+          # 板级 dtb 也放进包里：手里有 dtb 才能单换设备树、或用 dtc 反编译核对节点。
+          # 两档显示各一份，命名直接对上 boot.img / boot-720p.img。
+          cp "linux-${KERNEL_VER}/arch/arm/boot/dts/rockchip/${BOARD_DTB}" out/dtb-1080p.dtb
+          cp "linux-${KERNEL_VER}/arch/arm/boot/dts/rockchip/rk3188-adesk-720p.dtb" out/dtb-720p.dtb
           cat > out/构建说明.txt <<EOF
           RK3188 aDesk-STD-200H-s 主线 Linux 刷机包
           distro   : ${{ matrix.distro }} ${{ matrix.version }}（codename=${{ matrix.codename }}）
@@ -640,10 +746,12 @@ jobs:
           cpu      : cpu_max_mhz=${{ inputs.cpu_max_mhz }} cpu_governor=${{ inputs.cpu_governor }}
           版本口径 : 性能版=performance，省电版=powersave（板上可改 /etc/cpu-governor.conf 随时切）
           apt 源   : ubuntu=${{ inputs.ubuntu_mirror }} / debian=${{ inputs.debian_mirror }}
-          boot.img : 纯内核 + dtb（无 ramdisk）
+          boot.img : 纯内核 + dtb（无 ramdisk），显示 1920x1080@60（dclk 148.5MHz）
+          boot-720p.img: 同上，显示 1280x720@60（dclk 74.25MHz，原厂 TTL 实测档）
           rootfs.img: ${{ matrix.distro }} ${{ matrix.version }}，${{ inputs.rootfs_size }} ext4，label=rootfs
-          dtb      : ${BOARD_DTB}（单独一份，便于核对/替换）
-          刷写     : boot.img → boot 分区；rootfs.img → rootfs 分区；loader 用 parameter.txt
+          dtb      : dtb-1080p.dtb / dtb-720p.dtb（各一份，便于核对或单换设备树）
+          刷写     : boot.img 或 boot-720p.img 二选一 → boot 分区；rootfs.img → rootfs 分区；loader 用 parameter.txt
+                     两档 display 共用同一份 rootfs.img，只换 boot 文件，其余步骤完全相同
           EOF
           ls -l out/
           # 包名带上发行版、档位与策略，多套包一眼能分开
