@@ -76,6 +76,9 @@ jobs:
   build:
     runs-on: ubuntu-22.04
     timeout-minutes: 120
+    # 发布到 Releases 要写权限，默认 token 只给读
+    permissions:
+      contents: write
 
     steps:
       - name: 取源码
@@ -302,8 +305,8 @@ jobs:
           ./mkbootimg-src/mkbootimg --kernel /tmp/zImage-dtb -o out/boot.img
 
           ls -l out/boot.img
-          # ANDROID! 魔数 + 与 zImage-dtb 的尺寸关系，防止打出一个空壳
-          head -c 8 out/boot.img | grep -q "ANDROID!" || { echo "❌ boot.img 魔数不对"; exit 1; }
+          # ANDROID! 魔数：前 8 字节是纯 ASCII，直接比字符串，不用 grep 去啃二进制
+          [ "$(head -c 8 out/boot.img)" = "ANDROID!" ] || { echo "❌ boot.img 魔数不对"; exit 1; }
           python3 - <<'PY'
           import struct
           b=open("out/boot.img","rb").read()
@@ -347,10 +350,27 @@ jobs:
             bash build_rootfs.sh
 
           ls -l out/rootfs.img
-          # 产物自检：label / 关键文件 / 模块目录
-          sudo dumpe2fs -h out/rootfs.img 2>/dev/null | grep -q "volume name: rootfs" \
-            || { echo "❌ rootfs.img 的 label 不是 rootfs"; exit 1; }
-          echo "✅ rootfs.img 就绪"
+          # ---- 产物自检 ----
+          # 坑：dumpe2fs 打的是 "Filesystem volume name:   rootfs"，冒号后是多个空格。
+          # 早前拿 grep 拼 "volume name: rootfs"（一个空格）去匹配，label 明明写对了也会判失败。
+          # 现在直接用 e2label 取值做精确比对，并把实际值打出来，错了一眼能看见。
+          LBL=$(sudo e2label out/rootfs.img 2>/dev/null || true)
+          if [ "$LBL" != "rootfs" ]; then
+            echo "❌ rootfs.img 的 label 是 <${LBL}>，期望 <rootfs>"
+            exit 1
+          fi
+          echo "   label = ${LBL}"
+
+          # 关键文件在不在：不挂载，用 debugfs 直接查 inode（镜像此刻已 umount）
+          for f in /sbin/init /etc/fstab /etc/cpu-governor.conf \
+                   /usr/local/sbin/cpu-governor.sh /etc/rk3188-build; do
+            if ! sudo debugfs -R "stat $f" out/rootfs.img 2>/dev/null | grep -q "Inode:"; then
+              echo "❌ rootfs.img 里缺 $f"
+              exit 1
+            fi
+            echo "   ✓ $f"
+          done
+          echo "✅ rootfs.img 就绪（label=rootfs，关键文件齐全）"
 
       - name: 归档说明与产物
         run: |
@@ -375,6 +395,42 @@ jobs:
           cd out && zip -qr "../rk3188-linux-${TAG}.zip" . && cd ..
           ls -l "rk3188-linux-${TAG}.zip"
           echo "PKG=rk3188-linux-${TAG}.zip" >> "$GITHUB_ENV"
+
+          # Releases 的说明正文：构建说明 + 包指纹（sha256/大小/commit），下载的人能自证是哪个包
+          {
+            cat out/构建说明.txt
+            echo
+            echo "包文件  : rk3188-linux-${TAG}.zip"
+            echo "大小    : $(du -h "rk3188-linux-${TAG}.zip" | cut -f1)"
+            echo "sha256  : $(sha256sum "rk3188-linux-${TAG}.zip" | cut -d' ' -f1)"
+            echo "commit  : ${GITHUB_SHA}"
+          } > RELEASE_NOTES.md
+          cat RELEASE_NOTES.md
+
+      - name: 发布到 Releases
+        if: success()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          TAG="rk3188-${{ inputs.cpu_max_mhz }}-${{ inputs.cpu_governor }}-r${{ github.run_number }}"
+          ASSET="rk3188-linux-${{ inputs.cpu_max_mhz }}-${{ inputs.cpu_governor }}.zip"
+
+          test -s "$ASSET" || { echo "❌ 找不到产物 $ASSET"; exit 1; }
+
+          # 重跑同一 run_number 时同名 release 已存在，先摘掉再建，避免资产重名报 422
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "同名 release 已存在，先删除：$TAG"
+            gh release delete "$TAG" --yes --cleanup-tag
+          fi
+
+          gh release create "$TAG" "$ASSET" \
+            --target "$GITHUB_SHA" \
+            --title "RK3188 ${{ inputs.cpu_max_mhz }} / ${{ inputs.cpu_governor }} #${{ github.run_number }}" \
+            --notes-file RELEASE_NOTES.md
+
+          gh release view "$TAG" --json url,tagName -q '"✅ " + .tagName + "  " + .url"'
 
       - name: 上传产物
         uses: actions/upload-artifact@v4
