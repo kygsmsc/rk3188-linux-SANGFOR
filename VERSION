@@ -1,4 +1,4 @@
-规范版 v14
+规范版 v15
 kernel 6.12.117（页面可改）/ Ubuntu Base 22.04.5 或 Debian bookworm armhf
 v6: boot.img 头部校验改 8 字段
 v7: rootfs label 自检改 e2label + debugfs 关键文件检查
@@ -69,3 +69,16 @@ v14: DNS 改按归档基线（-开关版）的路子，不再依赖 systemd-reso
      · 修审计自身的静默退出：BAD=$(find ...) 在 /root 不存在时返回非 0，
        set -e 会让整个构建无提示退出；改为先判目录再 find，并兜 || true
 2026-12-19
+v15: Debian 侧两项改动。
+     · 快照不再钉死：debian_snapshot 留空 = 自动取镜像源上最新日期（抓目录页取
+       YYYYMMDD_HH:MM 的最大值；主站取不到自动换 CDN 节点），yml 里两处固定表
+       （bookworm 20261217_05:34 / trixie 20261217_05:41）整段删除，build_rootfs.sh
+       的 latest 分支补 CDN 兜底与"实际用到哪个快照"的日志。要可复现时把日志里
+       那个值填进 debian_snapshot 即可。
+     · 精简再补两条（只动 Debian 分支，Ubuntu 一行未改）：
+       ① purge vim + vim-runtime（LXC 基础包自带完整 vim，/usr/share/vim 占 40MB），
+          卸前确认 vim-tiny 在位，卸后若 /usr/bin/vi 断了就指回 vim.tiny；
+       ② 语言数据裁剪：/usr/share/locale 只留 en/en_GB/zh/zh_CN/zh_TW/zh_Hans/C/POSIX
+          （原 44MB），/usr/share/i18n/locales 只留中英文源与 include 骨架、
+          charmaps 整目录删除（原 17MB），另清 /usr/share/doc/*/html 与 examples。
+       合计约省 90MB rootfs 占用。

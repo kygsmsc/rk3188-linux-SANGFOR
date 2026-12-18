@@ -31,7 +31,7 @@ docs/技术参考.md              原厂驱动加载顺序对照 + 性能与内�
 | `distros` | `both` | `both` = Ubuntu 与 Debian 各起一个 job **并行**出包；也可只出其中一个 |
 | `ubuntu_version` | `22.04.5` | `22.04.5` / `24.04.5` 精确点版本；只写 `22.04` 则取该系列最新点版本 |
 | `debian_suite` | `bookworm` | `bookworm`(12) / `trixie`(13) |
-| `debian_snapshot` | 空 | 留空走**固定快照表**（bookworm=`20261217_05:34`、trixie=`20261217_05:41`），同一份代码任何时候出包都是同一个 rootfs；`latest` 才是取最新（不可复现） |
+| `debian_snapshot` | 空 | 留空 = **自动取镜像源上最新日期**（先抓目录页，主站取不到自动换 CDN 节点），日志会打印实际用到的快照名；要做可复现构建就把那个值填进来钉死 |
 | `kernel_ver` | `6.12.117` | kernel.org 正式版号，`6.12.117` / `6.6.30` 都行；下载目录按主版本推（`v6.x`） |
 | `ubuntu_mirror` | 华为云 `ubuntu-ports` | Ubuntu armhf 必须用 `*-ports` 类源；失败自动退回 `ubuntu_mirror_fallback`（官方源） |
 | `debian_mirror` | 阿里云 `debian` | `debian-security` 由它自动派生（`.../debian` → `.../debian-security`） |
@@ -39,13 +39,17 @@ docs/技术参考.md              原厂驱动加载顺序对照 + 性能与内�
 两处容易踩的：
 
 * **Debian 走 LXC 预构建 rootfs**（`images.linuxcontainers.org`）。它不像 Ubuntu 有官方最小 armhf base 包，
-  `debootstrap` 在境外 runner 上又慢又易断。LXC 目录名本身就是快照号，所以"钉死版本"就是钉死这个目录名；
+  `debootstrap` 在境外 runner 上又慢又易断。LXC 目录名本身就是快照号（`20261217_05:34` 这种），
+  默认留空就**自动取目录列表里最新的那个**（主站抓不到时换 `sgp1mirror01` CDN 节点抓）；
   下载完用同目录 `SHA256SUMS` 校验，再用 `xz -t` 验一遍压缩包完整性。
+  想让某次构建可复现，就把日志里打印的 `→ 最新快照 <值>` 填回 `debian_snapshot` 钉死。
 * **Debian 的"瘦"跟 Ubuntu Base 对齐**：Ubuntu Base 天生不带 `ifupdown / cron / rsyslog / logrotate /
-  man-db`，而 Debian 的 LXC 包是完整发行版裁出来的，这些都还在。构建时按发行版判断，Debian 会在装包后
-  把这几个卸掉（`dpkg-query` 确认装了才动），再 `apt-get autoremove --purge` 清孤儿依赖；Ubuntu 侧打印
-  "本就不带，跳过"。这样 5~19 段那套调优（networkd 接管网卡、journald 只放内存、zram、IRQ 亲和…）
-  在两个发行版上跑的是同一个基线。
+  man-db`，而 Debian 的 LXC 包是完整发行版裁出来的，这些都还在，连完整 `vim` + `vim-runtime`（40MB）
+  和全世界的语言包（`/usr/share/locale` 44MB、`/usr/share/i18n` 17MB）都带着。构建时按发行版判断：
+  Debian 会在装包后把这些卸掉（`dpkg-query` 确认装了才动，卸 `vim` 前先确认 `vim-tiny` 在位），
+  语言数据只留 `en / en_GB / zh_CN / zh_TW`，再 `apt-get autoremove --purge` 清孤儿依赖；
+  Ubuntu 侧打印"本就不带，跳过"。这样 5~19 段那套调优（networkd 接管网卡、journald 只放内存、zram、
+  IRQ 亲和…）在两个发行版上跑的是同一个基线。
 * **Ubuntu 不猜文件名**：先拉 `SHA256SUMS`，按里面真实存在的文件名选包，再用同一份文件里的哈希校验。
   只写 `22.04` 这种系列号时取该系列最大点版本；版本号写错（如 `22.04.9`）当场报"源里没有这个包"，不会静默退化成旧包。
 
@@ -129,7 +133,7 @@ TARGET_DIR=/tmp/rt DRY_RUN=1 bash build_rootfs.sh --inner   # 只写文件、不
 
 ```sh
 DISTRO=ubuntu UBUNTU_VERSION=22.04.5 bash build_rootfs.sh --fetch-only
-DISTRO=debian DEBIAN_SUITE=bookworm DEBIAN_SNAPSHOT=20261217_05:34 \
+DISTRO=debian DEBIAN_SUITE=bookworm DEBIAN_SNAPSHOT=latest \
   bash build_rootfs.sh --fetch-only
 ```
 

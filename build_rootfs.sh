@@ -16,7 +16,7 @@
 #   DISTRO=ubuntu CODENAME=jammy UBUNTU_VERSION=22.04.5 \
 #   ROOTFS_IMG=out/rootfs.img ROOTFS_SIZE=1G ROOT_PASSWORD=root123 \
 #   KERNEL_DIR=linux-6.12.117 ARCH=arm INSTALL_MESA=yes CPU_MAX_MHZ=1416 bash build_rootfs.sh
-#   DISTRO=debian DEBIAN_SUITE=bookworm DEBIAN_SNAPSHOT=20261217_05:34 …同上
+#   DISTRO=debian DEBIAN_SUITE=bookworm DEBIAN_SNAPSHOT=latest …同上（留空 = 自动取最新日期）
 #
 # 本地自检（不需要 root、不碰宿主机，只写文件并回显命令）：
 #   TARGET_DIR=/tmp/rt DRY_RUN=1 bash build_rootfs.sh --inner
@@ -169,11 +169,18 @@ fetch_debian_rootfs() {
 
   if [ -z "$snap" ] || [ "$snap" = "latest" ]; then
     log "解析 LXC 最新快照：$base/"
-    # 目录名在页面上是 %3A 形式，取出来还原成冒号
+    # 目录名在页面上是 %3A 形式，取出来还原成冒号。
+    # 主站偶尔连不上（限流 / 代理），同一个路径在 CDN 节点上结构完全一致，兜底再抓一次。
     snap=$(wget -q -O - "$base/" 2>/dev/null \
-             | grep -oE '[0-9]{8}_[0-9]{2}%3A[0-9]{2}' | sort -V | tail -1 | sed 's/%3A/:/' || true)
+             | grep -oE '[0-9]{8}_[0-9]{2}%3A[0-9]{2}' | sort -uV | tail -1 | sed 's/%3A/:/' || true)
+    if [ -z "$snap" ]; then
+      log "主站目录列表取不到，换 CDN 节点"
+      base="https://sgp1mirror01.do.images.linuxcontainers.org/images/debian/${DEBIAN_SUITE}/${DEBIAN_ARCH}/default"
+      snap=$(wget -q -O - "$base/" 2>/dev/null \
+               | grep -oE '[0-9]{8}_[0-9]{2}%3A[0-9]{2}' | sort -uV | tail -1 | sed 's/%3A/:/' || true)
+    fi
     [ -n "$snap" ] || die "取不到 ${base}/ 的快照列表（网络或路径不对）"
-    log "⚠️ 用的是最新快照 $snap —— 不可复现，正式出包请指定 debian_snapshot"
+    log "→ 最新快照 $snap（要可复现就在 debian_snapshot 里填死这个值）"
   fi
 
   local enc="${snap//:/%3A}"
@@ -541,7 +548,20 @@ echo "===== 3b. Debian 精简（对齐 Ubuntu Base 的精简程度）====="
 # 这里按发行版把多出来的卸掉 —— 目标不是"更狠"，而是让 Debian 的起步状态
 # 跟 v8 那版 Ubuntu 一样干净，后面 5~19 段的全套调优才对得上同样的基线。
 if [ "$DISTRO" = "debian" ]; then
-  for p in ifupdown cron rsyslog logrotate man-db manpages apt-listchanges; do
+  # 完整版 vim + vim-runtime 是 LXC 基础包自带的，光 /usr/share/vim/vim90 就 40MB；
+  # 本项目用的编辑器是 vim-tiny（PKGS_TOOLS 里已装，提供 /usr/bin/vi）。
+  # 卸完整版之前必须先确认 tiny 在位，否则 /usr/bin/vi 会直接断掉。
+  PURGE_EXTRA=""
+  if [ "$DRY" = "1" ]; then
+    PURGE_EXTRA="vim vim-runtime"
+    echo "  [dry] vim-tiny 在位则 purge vim vim-runtime"
+  elif dpkg-query -W -f='${Status}' vim-tiny 2>/dev/null | grep -q "install ok installed"; then
+    PURGE_EXTRA="vim vim-runtime"
+  else
+    echo "  ⚠️ vim-tiny 不在，保留完整 vim（否则 /usr/bin/vi 会断）"
+  fi
+
+  for p in ifupdown cron rsyslog logrotate man-db manpages apt-listchanges $PURGE_EXTRA; do
     if [ "$DRY" = "1" ]; then
       echo "  [dry] 若已安装则 apt-get purge $p"
       continue
@@ -553,6 +573,48 @@ if [ "$DISTRO" = "debian" ]; then
   done
   # 卸包留下的孤儿依赖连配置一起清（--purge），省几十 MB
   run apt-get autoremove -y -qq --purge || true
+
+  if [ "$DRY" = "1" ]; then
+    echo "  [dry] 清 /usr/share/locale 与 /usr/share/i18n（只留 en/en_GB/zh_CN/zh_TW）"
+  else
+    # 路径前缀 $R：chroot 里为空（即 /usr/...），本地 TARGET_DIR 自检时指向临时根，
+    # 不会误删宿主机的 /usr/share
+    # vim 卸掉后 alternatives 可能一时没有 vi（vim 是 priority 更高的那项），补一手
+    if [ -x "$R/usr/bin/vim.tiny" ] && [ ! -e "$R/usr/bin/vi" ]; then
+      ln -sf vim.tiny "$R/usr/bin/vi"
+      echo "  → /usr/bin/vi 指回 vim.tiny"
+    fi
+
+    # 语言数据：LXC 基础包带着全世界的译文（/usr/share/locale 44MB）
+    # 和 locales 源定义（/usr/share/i18n 17MB）。这台设备只用中英文，其余删掉。
+    # 保留的目录名同时兼容 zh / zh_CN / zh_TW / zh_Hans 几种写法。
+    for d in "$R"/usr/share/locale/*/; do
+      [ -d "$d" ] || continue
+      b=$(basename "$d")
+      case " en en_GB zh zh_CN zh_TW zh_Hans C POSIX " in
+        *" $b "*) continue ;;
+      esac
+      rm -rf "$d"
+    done
+
+    # locales 源定义只在板上跑 localedef 时才用；保留中英文源与它们 include 的骨架表
+    if [ -d "$R/usr/share/i18n/locales" ]; then
+      for f in "$R"/usr/share/i18n/locales/*; do
+        [ -f "$f" ] || continue
+        b=$(basename "$f")
+        case "$b" in
+          en_US|en_GB|zh_CN|zh_TW|i18n|iso14651_t1|iso14651_t1_common|translit_*) ;;
+          *) rm -f "$f" ;;
+        esac
+      done
+    fi
+    # charmaps 只有 localedef 编译时用，4MB 全删
+    rm -rf "$R/usr/share/i18n/charmaps"
+
+    # 文档里的 html 手册与示例代码，设备上永远打不开
+    rm -rf "$R"/usr/share/doc/*/html "$R"/usr/share/doc/*/examples 2>/dev/null || true
+  fi
+
   echo "  Debian 精简完成"
 else
   echo "  → Ubuntu Base 本就不带这些，跳过"
