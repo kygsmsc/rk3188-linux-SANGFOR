@@ -14,8 +14,10 @@ name: rk3188-linux
 #   2) defconfig 必须显式打开 CONFIG_PARTITION_ADVANCED + CONFIG_CMDLINE_PARTITION。
 #      教程用的 config-5.10.27-rk3188 里只有老符号 BLK_CMDLINE_PARSER=y，
 #      6.12 改了名，olddefconfig 不会帮你迁移，漏了就没有 blkdevparts 分区表。
-#   3) CONFIG_VIDEO_HANTRO 在 6.12 里是 tristate，_ROCKCHIP 是 bool 且 depends on 它，
-#      所以硬解开关必须是 =y/=y 两个，写成 =m 会被 Kconfig 直接丢掉。
+#   3) 硬解在这份 defconfig 里只能是 =m：VIDEO_HANTRO 是 tristate 且 depends on
+#      VIDEO_DEV，而本 config 是 MEDIA_SUPPORT=m / VIDEO_DEV=m，把 HANTRO 写 =y
+#      会被 olddefconfig 自动降回 m（v1 CI 就是挂在这里）。取值保持 Armbian 原样
+#      HANTRO=m + ROCKCHIP=y，模块 hantro-vpu.ko 由 rootfs 里的 modorder 开机加载。
 #   4) boot.img 不带 ramdisk（ramdisk_size=0）。老的 RK3188 loader 支持，
 #      cmdline 由 parameter.txt 交给内核，教程里也是这个形态。
 #
@@ -155,7 +157,7 @@ jobs:
             CONFIG_ARM_APPENDED_DTB CONFIG_ARM_ATAG_DTB_COMPAT
             CONFIG_ARM_ATAG_DTB_COMPAT_CMDLINE_FROM_BOOTLOADER
             CONFIG_SERIAL_EARLYCON
-            CONFIG_PARTITION_ADVANCED CONFIG_CMDLINE_PARTITION CONFIG_OF_PARTITION
+            CONFIG_PARTITION_ADVANCED CONFIG_CMDLINE_PARTITION
             CONFIG_MMC_DW CONFIG_MMC_DW_ROCKCHIP
             CONFIG_EXT4_FS CONFIG_EXT4_FS_POSIX_ACL
             CONFIG_DW_WATCHDOG CONFIG_MFD_RK8XX_I2C CONFIG_REGULATOR_RK808
@@ -182,11 +184,12 @@ jobs:
           fi
 
           # ---- 开关 hantro ----
-          # 6.12：VIDEO_HANTRO 是 tristate，VIDEO_HANTRO_ROCKCHIP 是 bool 且 depends on
-          # VIDEO_HANTRO。HANTRO=m 时 ROCKCHIP 这个 bool 就不可用，会被 Kconfig 丢掉，
-          # 于是"开了硬解但 /dev/video* 没有"。这里两个都给 y。
+          # VIDEO_HANTRO depends on VIDEO_DEV，而本 config 是 MEDIA_SUPPORT=m / VIDEO_DEV=m，
+          # 所以 HANTRO 的合法上限是 m（写 y 会被 olddefconfig 降回 m）。
+          # ROCKCHIP 那个 bool 在父项为 m 时仍是 y，含义是"该片段编进 hantro-vpu.ko"。
+          # 装法：模块烘进 rootfs.img，开机由 rk3188-modorder 按原厂顺序加载。
           if [ "${{ inputs.hantro }}" = "true" ]; then
-            scripts/config --enable CONFIG_VIDEO_HANTRO
+            scripts/config --module CONFIG_VIDEO_HANTRO
             scripts/config --enable CONFIG_VIDEO_HANTRO_ROCKCHIP
           else
             scripts/config --disable CONFIG_VIDEO_HANTRO
@@ -197,7 +200,9 @@ jobs:
 
           echo "===== 关键符号存活检查 ====="
           fail=0
-          for sym in CONFIG_PARTITION_ADVANCED CONFIG_CMDLINE_PARTITION CONFIG_OF_PARTITION \
+          # 注意：6.12 没有 CONFIG_OF_PARTITION 这个符号（blkdevparts 由 CMDLINE_PARTITION 解析），
+          # 早期版本曾把它写进断言，CI 会直接判死。
+          for sym in CONFIG_PARTITION_ADVANCED CONFIG_CMDLINE_PARTITION \
                      CONFIG_MMC_DW_ROCKCHIP CONFIG_EXT4_FS CONFIG_DW_WATCHDOG \
                      CONFIG_MFD_RK8XX_I2C CONFIG_REGULATOR_RK808 CONFIG_DRM_ROCKCHIP; do
             if ! grep -q "^${sym}=y" .config; then
@@ -209,8 +214,8 @@ jobs:
             grep -q "^CONFIG_DRM_LIMA=y" .config || { echo "❌ CONFIG_DRM_LIMA 没进"; fail=1; }
           fi
           if [ "${{ inputs.hantro }}" = "true" ]; then
-            grep -q "^CONFIG_VIDEO_HANTRO=y" .config        || { echo "❌ CONFIG_VIDEO_HANTRO 不是 y"; fail=1; }
-            grep -q "^CONFIG_VIDEO_HANTRO_ROCKCHIP=y" .config || { echo "❌ CONFIG_VIDEO_HANTRO_ROCKCHIP 不是 y（bool 只能 y/n）"; fail=1; }
+            grep -qE "^CONFIG_VIDEO_HANTRO=[ym]" .config      || { echo "❌ CONFIG_VIDEO_HANTRO 既不是 y 也不是 m"; fail=1; }
+            grep -q "^CONFIG_VIDEO_HANTRO_ROCKCHIP=y" .config || { echo "❌ CONFIG_VIDEO_HANTRO_ROCKCHIP 不是 y"; fail=1; }
           fi
           # 三个 governor 必须在（性能版/省电版靠运行时切，缺一个那档就白出）
           for sym in CONFIG_CPU_FREQ_GOV_PERFORMANCE CONFIG_CPU_FREQ_GOV_POWERSAVE \
@@ -250,6 +255,10 @@ jobs:
 
           ls -l arch/arm/boot/zImage
           ls -l arch/arm/boot/dts/rockchip/${BOARD_DTB}
+          # 硬解是 =m，必须确认模块真的编出来了（否则板上 /dev/video* 不会出现）
+          if [ "${{ inputs.hantro }}" = "true" ]; then
+            ls -l drivers/media/platform/verisilicon/hantro-vpu.ko
+          fi
 
       - name: 校验 dtb（节点与档位）
         run: |
@@ -324,6 +333,7 @@ jobs:
           INSTALL_SSH=yes \
           CPU_MAX_MHZ="$CAP" \
           GOVERNOR="${{ inputs.cpu_governor }}" \
+          HANTRO_MOD="$([ "${{ inputs.hantro }}" = "true" ] && echo yes || echo no)" \
             bash build_rootfs.sh
 
           ls -l out/rootfs.img
