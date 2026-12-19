@@ -41,6 +41,20 @@ docs/技术参考.md              原厂驱动加载顺序对照 + 性能与内�
 | `ubuntu_mirror` | 华为云 `ubuntu-ports` | Ubuntu armhf 必须用 `*-ports` 类源；失败自动退回 `ubuntu_mirror_fallback`（官方源） |
 | `debian_mirror` | 阿里云 `debian` | `debian-security` 由它自动派生（`.../debian` → `.../debian-security`） |
 
+## 硬件功能开关（勾了就开，不勾就关，同一个开关同时管内核配置与设备树）
+
+| 输入 | 默认 | 说明 |
+|---|---|---|
+| `mali400` | 勾 | Mali-400（lima 驱动）。不勾：`CONFIG_DRM_LIMA` 不开、`&gpu` 在 dtb 里 disable、Mesa 五包不烘进 rootfs |
+| `hantro` | 勾 | H.264 硬解（hantro/vpu）。不勾：`CONFIG_VIDEO_HANTRO` 不开、`&vpu` disable、modorder 不加载它 |
+| `cpu_dvfs` | **不勾** | CPU 调频。勾 = v18/v19 原样（`cpu_max_mhz` 与 性能/省电 策略生效）；不勾 = 删四核 OPP 表、`vdd_arm` 钉 1.35V，armclk 开机后不再变化 |
+| `cpu_max_mhz` | `full` | CPU 最高档，靠删 OPP 实现；**只在 `cpu_dvfs` 勾上时有效**，不勾时构建日志会打警告 |
+| `hdmi_stable` | 勾 | MS7210 CTS 判稳 + 四轮重试补丁 |
+
+原理：源 DTS 永远保持"全开且能用"的形态，构建时按勾选往拷贝出来的那份 DTS 末尾追加
+覆盖节点（`status = "disabled"` / `/delete-property/ operating-points-v2`），
+所以勾选框不会变成哑巴。dtb 编完还会反编译回来核对一遍，对不上直接不出包。
+
 两处容易踩的：
 
 * **Debian 走 LXC 预构建 rootfs**（`images.linuxcontainers.org`）。它不像 Ubuntu 有官方最小 armhf base 包，

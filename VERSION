@@ -1,4 +1,4 @@
-规范版 v19
+规范版 v20
 kernel 6.12.117（页面可改）/ Ubuntu Base 22.04.5 或 Debian bookworm armhf
 v6: boot.img 头部校验改 8 字段
 v7: rootfs label 自检改 e2label + debugfs 关键文件检查
@@ -189,3 +189,75 @@ v19: 三件事：串口掉字、随机死机、login 后刷屏；外加一处内
      · 撤回的两个方案（上一轮口头提过，均不成立）：RX_BD_NUM=512（8 位字段溢出）、
        把 hclk_emac 钉到 148.5MHz（父链是 cpll 384M→aclk_peri_pre 192M→hclk_peri，
        链路里没有 148.5 这一档，原厂也是 192M）。DTS 时钟一个字没动。
+
+v20: 对齐同芯片参考项目（rk3188-tvbox-debian / 开博尔 KIUI-3188）的"稳定优先"配置，
+     并把内核改造成"死机时能留下证据"的版本。驱动源码零改动，全部开关都在页面上。
+
+  【设计原则】凡是会动电源/频率/外设启停的东西，一律做成页面勾选框，
+  源 DTS 永远保持"全开且能用"的形态，构建时再按勾选在拷进内核树的那份 DTS 末尾
+  追加覆盖节点。好处：勾选与不勾选两条路都只改一处，不会出现"源文件写死 disabled
+  导致勾选框失效"这种哑巴问题。
+
+  一、CPU 调频（DVFS）→ 新页面开关 cpu_dvfs，默认不勾（= 关掉调频）
+     · 源 DTS 保持 cpufreq 可用：&cpu0..3 绑 cpu-supply = <&vdd_cpu>，
+       operating-points-v2 用 rk3188.dtsi 自带那张表，vdd_arm 850mV~1.4V。
+     · 不勾时，构建期在 DTS 末尾追加：
+         &cpu0..3 { /delete-property/ operating-points-v2; };
+         &vdd_cpu { regulator-min-microvolt = <1350000>;
+                    regulator-max-microvolt = <1350000>; };
+       cpufreq-dt 找不到 freq table 就不注册，armclk 不再变化，RK808 DCDC1
+       也不会再被频率切换拉着改电压。1.35V 覆盖 OPP 表最高一档（1608MHz）。
+     · 勾上就是 v18/v19 原样，cpu_max_mhz 与 性能/省电 策略都正常生效。
+     · 两句提醒：不勾时 cpu_max_mhz 失效（没有 cpufreq 就无从封顶，构建日志会打警告）；
+       armclk 的绝对值由 loader 决定，开机后用
+         mount -t debugfs none /sys/kernel/debug
+         grep -m1 armclk /sys/kernel/debug/clk/clk_summary
+       确认；若只有 312MHz，把 cpu_dvfs 勾上重出即可。
+
+  二、GPU / VPU → 恢复成 v18 的勾选框（mali400 / hantro，默认都勾）
+     · 源 DTS 里 &gpu / &vpu 保持 status = "okay"（v18 就是这样）。
+     · 不勾时，构建期追加 &gpu { status = "disabled"; }; 或 &vpu { status = "disabled"; };，
+       同时 defconfig 里 CONFIG_DRM_LIMA / CONFIG_VIDEO_HANTRO 也不会开，
+       Mesa 五包也不烘进 rootfs。四处同一个开关，不会出现"驱动编了但设备树关着"。
+     · 勾上就一切照旧，想用 GPU（lima/Mesa）或硬解（hantro）就勾。
+     · 为什么值得单独试一次关：它们各带独立电源域与时钟门控，是除 CPU/PL330 之外
+       仅有的能主动抢 AXI 总线的 master。参考项目明确不用这两个。
+       但这是实验项，不是结论 —— 默认仍按你的习惯开着。
+
+  三、eMMC 参数对齐（无论勾选如何都生效）
+     · 加 no-sd / no-sdio：只对卡发 MMC 命令。eMMC 收到 SDIO 的 CMD5（SLEEP_AWAKE）
+       属于未定义行为，主线默认会去试。
+     · 删掉 vmmc-supply = <&vcc_io>：dw_mmc 不再持有任何调节器句柄，开机/休眠/关机
+       全程不碰 PMIC。参考项目同样不写 vmmc/vqmmc。
+     · max-frequency 保持 48MHz SDR 不变：参考项目是 37.5MHz，但那是它那块板
+       原厂量到的值（EmmcBus_khz=37125）；本板原厂日志实测 48000，v17 起一直稳定。
+       不拿别人的数覆盖自己板上量到的数。
+
+  四、让内核会说话（参考项目没做，但本板必须做）
+     · 新增 ramoops：reserved-memory 划 1MiB @0x9ff00000（内存顶最后 1MiB）。
+       CONFIG_PSTORE_RAM / PSTORE_CONSOLE 本来就已经是 y，但 v19 及之前 DTS 里没有
+       ramoops 节点 —— 等于后端没接线，pstore 目录永远是空的。
+       现在 panic/oops 时内核日志会落到这块内存，重启后可从 /sys/fs/pstore/ 取出。
+       注意：本板是看门狗硬复位，loader 会重跑 DDR 初始化，不保证能活下来；
+       活下来就是白赚，活不下来也不影响任何功能。
+     · CMDLINE 加 oops=panic：任何 oops 立刻 panic（配合已有 panic=10 自动重启），
+       不再出现"内核报了个错但系统继续跑、然后莫名冻死"这种无法归因的状态。
+     · defconfig 打开三个探针（v19 及之前全关，这是排查一直原地打转的根本原因）：
+         CONFIG_STACKTRACE=y            —— 有栈回溯，死机时才可能看到调用链
+         CONFIG_DETECT_HUNG_TASK=y      —— D 状态任务卡死 120s 打印全部栈
+         CONFIG_SOFTLOCKUP_DETECTOR=y   —— CPU 长时间不让出时打印当前栈
+       这三个只在异常时才有输出，正常跑零开销。
+       本板现象是"CPU 卡在总线访问上、中断进不来"，这类卡死连 softlockup 都打不出来 ——
+       打不出来本身也是结论（说明不是普通死循环/锁死）。
+
+  五、CMDLINE（parameter.txt 与 DTS 两处逐字一致，构建时比对）
+     在 panic=10 后插入 oops=panic。其余一字未动。
+
+  六、CI 断言（不满足直接不出包）
+     · 源 DTS 形态：四个核都必须绑 cpu-supply、源里不许出现删 OPP 的语句、
+       &gpu / &vpu 都必须是 okay —— 写死任何一条，对应勾选框就废了。
+     · 构建期追加代码必须存在（防止有人把开关删了却保留页面输入）。
+     · dtb 落地校验：编完的 dtb 反编译回来，&gpu/&vpu 的 status 必须与勾选一致，
+       cpu_dvfs 不勾时 cpu@0 不许有 operating-points-v2。
+     · defconfig 必须 STACKTRACE / DETECT_HUNG_TASK / SOFTLOCKUP_DETECTOR /
+       PSTORE / PSTORE_RAM / PSTORE_CONSOLE 六项全 y；cmdline 必须含 oops=panic。

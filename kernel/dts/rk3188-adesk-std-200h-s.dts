@@ -119,7 +119,7 @@
 		 * v19 两处同时去掉 keep_bootcon、加上 loglevel=4。
 		 */
 		stdout-path = "serial2:115200n8"; /* 只给 earlycon 用：那时还没有显存可画 */
-		bootargs = "earlyprintk console=ttyS2,115200 console=tty0 fbcon=nodefer loglevel=4 root=/dev/mmcblk1p1 rootfstype=ext4 rw rootwait init=/sbin/init blkdevparts=mmcblk1:-@24M(rootfs) mtdparts=rk29xxnand:0x00008000@0x00002000(boot),-@0x0000A000(rootfs) dwc_driver=2 usbcore.autosuspend=-1 dwc2.power_down=0 clk_ignore_unused pd_ignore_unused panic=10 cma=64M";
+		bootargs = "earlyprintk console=ttyS2,115200 console=tty0 fbcon=nodefer loglevel=4 root=/dev/mmcblk1p1 rootfstype=ext4 rw rootwait init=/sbin/init blkdevparts=mmcblk1:-@24M(rootfs) mtdparts=rk29xxnand:0x00008000@0x00002000(boot),-@0x0000A000(rootfs) dwc_driver=2 usbcore.autosuspend=-1 dwc2.power_down=0 clk_ignore_unused pd_ignore_unused panic=10 oops=panic cma=64M";
 	};
 
 	memory@60000000 {
@@ -142,6 +142,33 @@
 		#address-cells = <1>;
 		#size-cells = <1>;
 		ranges;
+
+		/* v20 新增：ramoops —— 让内核在临死前把日志写进内存。
+		 *
+		 * 为什么需要它：本板的现象是"HDMI 花屏 + 内核零输出 + 永不自己重启"，
+		 * 现场什么都没留下，只能靠看门狗 30s 后硬复位，复位后 dmesg 是空的。
+		 * ramoops 让 panic/oops 时把 printk 环形缓冲、控制台输出、pmsg 落到
+		 * 一块预留内存里，下次开机从 /sys/fs/pstore/ 取出来看。
+		 *
+		 * 占用：内存顶最后 1MiB（0x9ff00000~0xa0000000），从 1GB 里扣 1MB。
+		 * 布局：console 256K、pmsg 128K、每份 dmesg 128K × 2 份 = 640K < 1MiB。
+		 *
+		 * 必须同时有 CONFIG_PSTORE=y / PSTORE_RAM=y / PSTORE_CONSOLE=y
+		 * 和这个节点 —— 三者缺一，/sys/fs/pstore 就是空的。v19 及之前
+		 * 配置里那三项一直是 y，只是这里没接线，所以一直是空的。
+		 *
+		 * 一句实话：本板是看门狗硬复位，loader 会重跑 DDR 初始化，
+		 * 这块内容不一定活得下来。能活是白赚，活不下来也不影响任何功能。
+		 * 回退：删掉整个 ramoops@9ff00000 节点即可。 */
+		ramoops: ramoops@9ff00000 {
+			compatible = "ramoops";
+			reg = <0x9ff00000 0x100000>;
+			record-size = <0x20000>;
+			console-size = <0x40000>;
+			pmsg-size = <0x20000>;
+			ftrace-size = <0>;
+			ecc-size = <0>;
+		};
 	};
 
 	vcc_sys: vsys-regulator {
@@ -389,6 +416,27 @@
 	};
 };
 
+/* ===================================================================
+ * CPU 调频（DVFS）—— 由页面上 cpu_dvfs 勾选框决定，DTS 本身保持"开着"
+ * ---------------------------------------------------------------
+ * 这里写的是 cpufreq-dt 能正常工作的形态（cpu-supply 绑 vdd_cpu，
+ * operating-points-v2 用 rk3188.dtsi 自带的那张表）。
+ *
+ * 当页面上 cpu_dvfs **不勾**（默认）时，构建脚本会在拷进内核树的那份
+ * DTS 末尾追加四条 /delete-property/ operating-points-v2，并把 vdd_cpu
+ * 钉成 1.35V —— 那时 cpufreq-dt 不注册、armclk 不再变化。做法抄自同芯片
+ * 参考项目 rk3188-tvbox-debian（开博尔 KIUI-3188）。
+ *
+ * 为什么默认关：本板实测 3h36m 内重启 19 次、平均 11 分钟一次，重载 3~4
+ * 分钟就死、轻载能撑 21~34 分钟 —— 死亡间隔随负载变。参考项目关掉一切
+ * 动态电源行为后长期稳定，两者形成直接对照，值得验证。
+ *
+ * 勾上 cpu_dvfs 就是 v18/v19 的老行为（cpu_max_mhz 与 性能/省电 策略才有意义）。
+ *
+ * 开机后确认到底是哪种形态：
+ *   ls /sys/devices/system/cpu/cpu0/cpufreq        # 目录在 = 调频开着
+ *   mount -t debugfs none /sys/kernel/debug; grep -m1 armclk /sys/kernel/debug/clk/clk_summary
+ * =================================================================== */
 &cpu0 { cpu-supply = <&vdd_cpu>; };
 &cpu1 { cpu-supply = <&vdd_cpu>; };
 &cpu2 { cpu-supply = <&vdd_cpu>; };
@@ -456,7 +504,12 @@
 			 * RK808 DCDC1 硬件范围是 712.5mV~1.5V（drivers/regulator/rk808-regulator.c:
 			 *   min_uV=712500, uV_step=12500, n_voltages=64），1.35V 完全在范围内。
 			 * 这里放成 850mV~1.4V，让 OPP 表全部频点可用，最高 1.608GHz。
-			 * 若换到供电能力不同的板子，改这两个值即可，不用动内核。 */
+			 * 若换到供电能力不同的板子，改这两个值即可，不用动内核。
+			 *
+			 * 当页面 cpu_dvfs 不勾时，构建脚本会在 DTS 末尾追加
+			 *   &vdd_cpu { regulator-min-microvolt = <1350000>;
+			 *              regulator-max-microvolt = <1350000>; };
+			 * 把这一路钉死（那时已经没有调频，钉 1.35V 覆盖全部频点）。 */
 			vdd_cpu: DCDC_REG1 { regulator-always-on; regulator-boot-on; regulator-min-microvolt = <850000>; regulator-max-microvolt = <1400000>; regulator-name = "vdd_arm"; };
 			vdd_core: DCDC_REG2 { regulator-always-on; regulator-boot-on; regulator-min-microvolt = <1100000>; regulator-max-microvolt = <1100000>; regulator-name = "vdd_core"; };
 			/* 这里**不能**写 regulator-min/max-microvolt。
@@ -535,7 +588,18 @@
 	max-frequency = <48000000>;
 	pinctrl-names = "default";
 	pinctrl-0 = <&emmc_clk>, <&emmc_cmd>, <&emmc_rst>;
-	vmmc-supply = <&vcc_io>;
+	/* v20（对齐参考项目）：
+	 *   no-sd / no-sdio —— 只对卡发 MMC 命令。默认主线在这个 host 上也会试
+	 *     SD 的 CMD8/ACMD41 与 SDIO 的 CMD5；eMMC 收到 CMD5(SLEEP_AWAKE) 属于
+	 *     未定义行为，没必要让它去试。
+	 *   去掉 vmmc-supply —— dw_mmc 从此不持有任何调节器句柄，开机/休眠/关机
+	 *     全程不碰 PMIC。保留 vmmc 时它会在 probe 与 shutdown 时 enable/disable
+	 *     这个调节器，虽然 vcc_io 是 always-on 不会真断电，但少一个交互点更干净。
+	 * 参考项目同样不写 vmmc/vqmmc（它写的是 "dw_mmc then assumes 3.2-3.4 V
+	 * and never touches a regulator"）。
+	 * 回退：删掉 no-sd/no-sdio 两行，把 vmmc-supply = <&vcc_io>; 放回来。 */
+	no-sd;
+	no-sdio;
 	status = "okay";
 };
 
@@ -1002,6 +1066,12 @@
  * gpu_opp_table 里，板级只负责打开节点。
  */
 &gpu {
+	/* 开关在页面的 mali400 勾选框上（v18 起就是这个规矩）。
+	 * DTS 里保持 okay —— 勾了就编 lima、烘 Mesa，节点自然就起来；
+	 * 没勾时构建脚本会在拷进内核树的那份 DTS 末尾追加
+	 *   &gpu { status = "disabled"; };
+	 * 把它关掉，同时 defconfig 里 CONFIG_DRM_LIMA 也不会开。
+	 * 所以"要就勾选，不要就不勾选"两处是同一个开关，不会打架。 */
 	status = "okay";
 };
 
@@ -1014,5 +1084,9 @@
  * CONFIG_VIDEO_HANTRO_ROCKCHIP，两者都是 bool，只能 =y）。
  */
 &vpu {
+	/* 开关在页面的 hantro 勾选框上。DTS 里保持 okay；
+	 * 没勾时构建脚本追加 &vpu { status = "disabled"; };，
+	 * 同时 defconfig 里 CONFIG_VIDEO_HANTRO 不开、modorder 也不加载它。
+	 * 两处同一个开关，不会出现"驱动编了但设备树关着"这种半开状态。 */
 	status = "okay";
 };
