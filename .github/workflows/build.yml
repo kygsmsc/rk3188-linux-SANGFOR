@@ -92,13 +92,17 @@ on:
         type: string
         default: "https://mirrors.aliyun.com/debian"
       mali400:
-        description: "Mali-400 GPU（lima）"
+        description: "Mali-400 GPU（lima）：勾选=启用，不勾=设备树与驱动一起关"
         type: boolean
         default: true
       hantro:
-        description: "H.264 硬解（hantro，vpu）"
+        description: "H.264 硬解（hantro，vpu）：勾选=启用，不勾=设备树与驱动一起关"
         type: boolean
         default: true
+      cpu_dvfs:
+        description: "CPU 调频（DVFS）：勾选=保留调频（v18 行为），不勾=关掉调频并把 vdd_arm 钉 1.35V"
+        type: boolean
+        default: false
       hdmi_stable:
         description: "HDMI 稳定性补丁（ms7210 CTS 判稳 + 四轮重试）"
         type: boolean
@@ -330,6 +334,64 @@ jobs:
           fi
           echo "✅ cmdline 一致，${#A} 字节（mkbootimg cmdline 上限 512）"
 
+      - name: 校验源 DTS 与 defconfig 的形态（开关要靠它才生效）
+        run: |
+          set -euo pipefail
+          DTS=kernel/dts/rk3188-adesk-std-200h-s.dts
+          DEF=kernel/configs/3188_defconfig
+          fail=0
+          say() { echo "❌ $*"; fail=1; }
+          ok()  { echo "✅ $*"; }
+
+          # 注释里也写着这些词（"构建期追加 &gpu { status = disabled }"），
+          # 所以先去掉 /* */ 与 // 注释，只看真正的属性行，避免误判。
+          python3 - "$DTS" > /tmp/dts.clean <<'PY'
+          import re, sys
+          s = open(sys.argv[1], encoding='utf-8').read()
+          s = re.sub(r'/\*.*?\*/', '', s, flags=re.S)
+          s = re.sub(r'//[^\n]*', '', s)
+          print(s)
+          PY
+
+          # 1) 源 DTS 必须是"cpufreq 可用"的形态：四个核都绑 vdd_cpu。
+          #    关调频是构建期追加的事，不能写死在源文件里，否则 cpu_dvfs 勾了也没用。
+          n=$(grep -c 'cpu-supply = <&vdd_cpu>' /tmp/dts.clean || true)
+          if [ "$n" != "4" ]; then say "源 DTS 里 cpu-supply = <&vdd_cpu> 出现 ${n} 次，应为 4（cpu_dvfs 勾上时要能调频）"; else ok "四个核都绑着 vdd_cpu"; fi
+          n=$(grep -c '/delete-property/ operating-points-v2' /tmp/dts.clean || true)
+          if [ "$n" != "0" ]; then say "源 DTS 里已经有 ${n} 处删 OPP（应留给构建期追加，否则 cpu_dvfs 开关失效）"; else ok "源 DTS 未删 OPP（开关留给构建期）"; fi
+
+          # 2) eMMC：必须 no-sd / no-sdio，且不许再持有 vmmc
+          grep -q '^[[:space:]]*no-sd;'  /tmp/dts.clean && grep -q '^[[:space:]]*no-sdio;' /tmp/dts.clean \
+            && ok "eMMC no-sd / no-sdio 在位" || say "eMMC 缺 no-sd 或 no-sdio"
+          if awk '/^&emmc \{/,/^\};/' /tmp/dts.clean | grep -q '^[[:space:]]*vmmc-supply'; then say "&emmc 里还有 vmmc-supply（dw_mmc 会去碰 PMIC）"; else ok "eMMC 不持有 vmmc"; fi
+
+          # 3) &gpu / &vpu 在源 DTS 里必须是 okay —— 开关在构建期追加，
+          #    源文件写死 disabled 就等于把 mali400/hantro 勾选框废掉了。
+          awk '/^&gpu \{/,/^\};/' /tmp/dts.clean | grep -q 'status = "okay"' && ok "&gpu 默认 okay（勾选框可关）" || say "&gpu 在源 DTS 里不是 okay，mali400 勾选框会失效"
+          awk '/^&vpu \{/,/^\};/' /tmp/dts.clean | grep -q 'status = "okay"' && ok "&vpu 默认 okay（勾选框可关）" || say "&vpu 在源 DTS 里不是 okay，hantro 勾选框会失效"
+
+          # 4) 构建期追加开关的代码必须在（否则勾选框只是改 config，节点不动）
+          W=.github/workflows/build.yml
+          grep -qF '&gpu { status = "disabled"; };' "$W" \
+            && ok "mali400 不勾时会在构建期把 &gpu 关掉" || say "构建期缺 mali400 的设备树处理"
+          grep -qF '&vpu { status = "disabled"; };' "$W" \
+            && ok "hantro 不勾时会在构建期把 &vpu 关掉" || say "构建期缺 hantro 的设备树处理"
+          grep -qF '&cpu0 { /delete-property/ operating-points-v2; };' "$W" \
+            && ok "cpu_dvfs 不勾时会在构建期删 OPP" || say "构建期缺 cpu_dvfs 的处理"
+
+          # 5) ramoops 节点必须在，且 cmdline 有 oops=panic
+          grep -q 'compatible = "ramoops"' /tmp/dts.clean && ok "ramoops 节点在位" || say "DTS 里没有 ramoops 节点（pstore 后端没接线）"
+          A=$(sed -n 's/^CMDLINE:\(.*\)$/\1/p' flash/parameter.txt | head -1)
+          printf '%s' "$A" | grep -q 'oops=panic' && ok "cmdline 含 oops=panic" || say "cmdline 缺 oops=panic"
+
+          # 6) 三个探针必须在 defconfig 里打开（否则死机还是零证据）
+          for k in CONFIG_STACKTRACE CONFIG_DETECT_HUNG_TASK CONFIG_SOFTLOCKUP_DETECTOR \
+                   CONFIG_PSTORE CONFIG_PSTORE_RAM CONFIG_PSTORE_CONSOLE; do
+            grep -qx "${k}=y" "$DEF" && ok "$k=y" || say "$k 未打开"
+          done
+
+          [ "$fail" = "0" ] && echo "✅ 源 DTS / defconfig 形态校验通过" || exit 1
+
       - name: 下载内核
         run: |
           set -euo pipefail
@@ -549,6 +611,45 @@ jobs:
             *) echo "❌ 未知档位 ${{ inputs.cpu_max_mhz }}"; exit 1 ;;
           esac
 
+          # ---- 开关 cpu_dvfs ----
+          # 不勾（默认）：把 OPP 表从四个核上删掉、vdd_arm 钉 1.35V。
+          # 做法是"在拷贝出来的这份 DTS 末尾追加覆盖节点"，不改仓库里那份源 DTS ——
+          # 源 DTS 永远保持 cpufreq 能用的形态，勾上 cpu_dvfs 就是 v18/v19 原样。
+          if [ "${{ inputs.cpu_dvfs }}" != "true" ]; then
+            cat >> "$DST" <<'EOT'
+          
+          /* ---- 构建期追加：关闭 CPU 调频（页面 cpu_dvfs 未勾选） ---- */
+          &cpu0 { /delete-property/ operating-points-v2; };
+          &cpu1 { /delete-property/ operating-points-v2; };
+          &cpu2 { /delete-property/ operating-points-v2; };
+          &cpu3 { /delete-property/ operating-points-v2; };
+          &vdd_cpu { regulator-min-microvolt = <1350000>; regulator-max-microvolt = <1350000>; };
+          EOT
+            echo "cpu_dvfs=off → 已删四核 OPP 表、vdd_arm 钉 1.35V（armclk 开机后不再变化）"
+            if [ "${{ inputs.cpu_max_mhz }}" != "full" ] && [ "${{ inputs.cpu_max_mhz }}" != "1608" ]; then
+              echo "  ⚠️  cpu_max_mhz=${{ inputs.cpu_max_mhz }} 在 cpu_dvfs 关闭时不生效（没有 cpufreq 了，频率由 loader 决定）"
+            fi
+          else
+            echo "cpu_dvfs=on → 保留 cpufreq，cpu_max_mhz 与 性能/省电 策略都正常生效"
+          fi
+
+          # ---- 开关 mali400 / hantro ----
+          # 目的是让"设备树节点"和"内核配置"两处永远是同一个状态：
+          # 不勾 → 不再编 lima/hantro，同时把节点 disable；
+          # 勾上 → 两边都开。不会出现"驱动编了但设备树关着"或反之。
+          if [ "${{ inputs.mali400 }}" != "true" ]; then
+            printf '\n&gpu { status = "disabled"; };\n' >> "$DST"
+            echo "mali400=off → &gpu 已 disable（同时 CONFIG_DRM_LIMA 不会开）"
+          else
+            echo "mali400=on  → &gpu 保持 okay"
+          fi
+          if [ "${{ inputs.hantro }}" != "true" ]; then
+            printf '\n&vpu { status = "disabled"; };\n' >> "$DST"
+            echo "hantro=off  → &vpu 已 disable（同时 CONFIG_VIDEO_HANTRO 不会开）"
+          else
+            echo "hantro=on   → &vpu 保持 okay"
+          fi
+
           # 第二套显示时序：720p60。原厂 TTL 日志 1.03s 有 dclk_lcdc0 = 74250000 >> fps:60，
           # 说明这块屏原生跑 720p60，1080p60（148.5MHz）是主线这边选的更清晰的一档。
           # 两档都编出来放进同一个包（boot.img / boot-720p.img），刷哪个由用户决定。
@@ -652,6 +753,46 @@ jobs:
             1008) grep -q "opp-1200000000" /tmp/board.dts && { echo "❌ 1008 档还留着 1200"; fail=1; } ;;
             full|1608) grep -q "opp-1608000000" /tmp/board.dts || { echo "❌ full 档 1608 不见了"; fail=1; } ;;
           esac
+
+          # 开关必须真的落进 dtb：勾了就是 okay，没勾就是 disabled。
+          # 只看源 DTS 没用 —— 追加的覆盖节点要等 dtc 合并完才算数。
+          python3 - /tmp/board.dts "${{ inputs.mali400 }}" "${{ inputs.hantro }}" "${{ inputs.cpu_dvfs }}" <<'PY' || fail=1
+          import re, sys
+          path, mali, hantro, dvfs = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+          s = open(path, encoding='utf-8', errors='replace').read()
+
+          def block(name):
+              m = re.search(r'\n\s*%s\s*\{(.*?)\n\s*\};' % re.escape(name), s, re.S)
+              return m.group(1) if m else None
+
+          good = True
+          for node, on in (("gpu@10090000", mali == "true"),
+                           ("video-codec@10104000", hantro == "true")):
+              b = block(node)
+              if b is None:
+                  print("  ❌ dtb 里找不到节点 %s" % node); good = False; continue
+              m = re.search(r'status\s*=\s*"([^"]*)"', b)
+              got = m.group(1) if m else "(无)"
+              want = "okay" if on else "disabled"
+              if got != want:
+                  print("  ❌ %s 的 status=%s，应与勾选一致（%s）" % (node, got, want)); good = False
+              else:
+                  print("  ✅ %s status=%s（与勾选一致）" % (node, got))
+
+          if dvfs != "true":
+              b = block("cpu@0") or ""
+              if "operating-points-v2" in b:
+                  print("  ❌ cpu_dvfs=off，但 cpu@0 还挂着 operating-points-v2"); good = False
+              else:
+                  print("  ✅ cpu_dvfs=off，cpu@0 已无 operating-points-v2（调频不会起来）")
+          else:
+              b = block("cpu@0") or ""
+              if "operating-points-v2" not in b:
+                  print("  ❌ cpu_dvfs=on，但 cpu@0 没有 operating-points-v2（调频起不来）"); good = False
+              else:
+                  print("  ✅ cpu_dvfs=on，cpu@0 带 operating-points-v2（调频可用）")
+          sys.exit(0 if good else 1)
+          PY
 
           # 720p dtb：节点要一样齐，时序数值必须真的落到 720p60（74.25MHz / 1650x750）
           "$DTC" -I dtb -O dts arch/arm/boot/dts/rockchip/rk3188-adesk-720p.dtb > /tmp/board720.dts 2>/dev/null
@@ -818,6 +959,7 @@ jobs:
           root 密码 : ${{ inputs.root_password }}（串口 / SSH 直登）
           eth0 MAC : ${{ inputs.mac_addr }}（写在 dtb 的 local-mac-address 里）
           开关     : mali400=${{ inputs.mali400 }} hantro=${{ inputs.hantro }} hdmi_stable=${{ inputs.hdmi_stable }}
+          cpu 调频 : cpu_dvfs=${{ inputs.cpu_dvfs }}（不勾=关调频、vdd_arm 钉 1.35V、armclk 不再变化）
           cpu      : cpu_max_mhz=${{ inputs.cpu_max_mhz }} cpu_governor=${{ inputs.cpu_governor }}
           版本口径 : 性能版=performance，省电版=powersave（板上可改 /etc/cpu-governor.conf 随时切）
           apt 源   : ubuntu=${{ inputs.ubuntu_mirror }} / debian=${{ inputs.debian_mirror }}
