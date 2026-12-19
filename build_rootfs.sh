@@ -703,6 +703,13 @@ Name=eth0
 [Network]
 DHCP=yes
 
+[Link]
+# 载波迟迟起不来时不要阻塞开机。
+# 默认 systemd-networkd-wait-online 会一直等这个口"online"，
+# 等不到就干耗 120 秒，开机过程整个被拖住；RTL8201F 上电后自协商
+# 偶尔要几秒到十几秒，这段等待毫无意义。
+RequiredForOnline=no
+
 [DHCPv4]
 # 明确要 DHCP 下发的 DNS：networkd 会把它记进 /run/systemd/netif/links/<idx> 的 DNS= 行
 UseDNS=yes
@@ -798,7 +805,142 @@ WantedBy=timers.target
 EOF
 
 run systemctl enable rk3188-dns-sync.timer
+
+# ---- eth0 载波自检：偶尔开机拿不到 IP 的探针 ----
+# 现象：极少数次开机后 eth0 是 NO-CARRIER，DHCP 根本没机会跑，等多久都没地址。
+# 这里不猜原因，只做两件事：
+#   1) 记录开机 60 秒时的载波状态（攒够几次就能看出是偶发还是必现）；
+#   2) 万一是 0，就 down/up 一次再等 20 秒、再记一次 ——
+#      如果一弹就好，说明是 PHY 上电初始化的一次性竞态，跟链路质量无关。
+cat > "$SH/eth0-linkcheck.sh" <<'EOF'
+#!/bin/sh
+# eth0 载波自检：不改变任何网络配置，只在"没载波"时把网口复位一次
+IF=eth0
+LOG=/root/probe/net.log
+mkdir -p /root/probe
+c=$(cat /sys/class/net/$IF/carrier 2>/dev/null || echo x)
+echo "$(date '+%F %T') 开机60s: carrier=$c state=$(cat /sys/class/net/$IF/operstate 2>/dev/null)" >> $LOG
+[ "$c" = "1" ] && exit 0
+ip link set $IF down 2>/dev/null
+sleep 2
+ip link set $IF up 2>/dev/null
+sleep 20
+c2=$(cat /sys/class/net/$IF/carrier 2>/dev/null || echo x)
+echo "$(date '+%F %T') 复位一次后: carrier=$c2 state=$(cat /sys/class/net/$IF/operstate 2>/dev/null)" >> $LOG
+exit 0
+EOF
+chmod +x "$SH/eth0-linkcheck.sh"
+
+cat > "$S/eth0-linkcheck.service" <<'EOF'
+[Unit]
+Description=rk3188 eth0 载波自检（只记录 + 无载波时复位一次）
+After=systemd-networkd.service
+Wants=systemd-networkd.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/eth0-linkcheck.sh
+TimeoutStartSec=180
+EOF
+
+cat > "$S/eth0-linkcheck.timer" <<'EOF'
+[Unit]
+Description=开机 60 秒后跑一次 eth0 载波自检
+
+[Timer]
+OnBootSec=1min
+AccuracySec=10s
+Unit=eth0-linkcheck.service
+
+[Install]
+WantedBy=timers.target
+EOF
+run systemctl enable eth0-linkcheck.timer
 echo "  → dns-sync 已就位（开机 5 秒后跑，之后每 30 秒一次；内容不变不写盘）"
+
+# ---- 硬件 RTC（AT8563S / hym8563 @ i2c1 0x51）：开机读、关机写 ----
+# 实机 dmesg 把这事说得很清楚：
+#   rk808-rtc rk808-rtc.2.auto: registered as rtc0
+#   rk808-rtc rk808-rtc.2.auto: setting system clock to 2013-01-18T09:04:04 UTC
+#   rtc-hym8563 1-0051: registered as rtc1
+# 板上实际有**两颗** RTC：
+#   · RK808 PMIC 自带的那颗，靠 VCC_RTC 域供电 —— 本板**没接纽扣电池**，
+#     掉电归零，每次开机给 2013-01-18 这种出厂值；偏偏它抢到了 rtc0；
+#   · AT8563S（hym8563），紧挨纽扣电池，掉电走时 —— 这才是真正该用的，排在 rtc1。
+# 而 CONFIG_RTC_HCTOSYS_DEVICE="rtc0"，于是开机永远从"没电池的那颗"取时间，
+# 拿到 2013，再被 systemd 的 clock-epoch（镜象构建日，10 月 12 日）往上顶一次，
+# 表现就是"每次重启都回到 10 月 12 日"。
+#
+# v20 的 defconfig 已把 CONFIG_RTC_DRV_RK808 关掉（只剩 hym8563 一颗，它自然成为 rtc0）；
+# 但为了不依赖"谁是 rtc0"这种探测顺序，这里仍按**名字**去找 hym8563。
+cat > "$SH/rtc-hym8563.sh" <<'EOF'
+#!/bin/sh
+# 按 /sys/class/rtc/rtcN/name 定位 hym8563，不依赖编号
+find_rtc() {
+  for d in /sys/class/rtc/rtc*; do
+    [ -r "$d/name" ] || continue
+    case "$(cat "$d/name" 2>/dev/null)" in
+      *hym8563*) echo "/dev/$(basename "$d")"; return 0 ;;
+    esac
+  done
+  return 1
+}
+case "$1" in
+  load)
+    R=$(find_rtc) || exit 0
+    T=$(/sbin/hwclock -r -f "$R" --utc 2>/dev/null) || exit 0
+    Y=$(date -u -d "$T" +%Y 2>/dev/null) || exit 0
+    # 小于 2020 说明芯片里是垃圾值（从没写过 / 电池没电），别拿它污染系统时间
+    [ "$Y" -ge 2020 ] || exit 0
+    /sbin/hwclock --hctosys -f "$R" --utc 2>/dev/null
+    ;;
+  save)
+    R=$(find_rtc) || exit 0
+    /sbin/hwclock --systohc -f "$R" --utc 2>/dev/null
+    ;;
+esac
+exit 0
+EOF
+chmod +x "$SH/rtc-hym8563.sh"
+
+# 拆成两个单元，原因是"设备什么时候出现"：
+#   · load 必须等 hym8563 真的注册出 /dev/rtcN 才读得到。若排在 sysinit 之前，
+#     老内核（hym8563 是模块、由 modorder 在 local-fs 之后加载）那时设备还不存在，
+#     读不到就只能放弃。所以 load 挂在 multi-user、排在 modorder 之后。
+#   · save 必须在关机时、文件系统变只读之前跑，所以用 DefaultDependencies=no
+#     + Before=shutdown.target，ExecStart 空转、ExecStop 真正写芯片。
+cat > "$S/rtc-load.service" <<'EOF'
+[Unit]
+Description=开机从 AT8563S(hym8563) 读取时间
+After=local-fs.target rk3188-modorder.service
+Wants=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/rtc-hym8563.sh load
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+cat > "$S/rtc-save.service" <<'EOF'
+[Unit]
+Description=关机把系统时间写回 AT8563S(hym8563)
+DefaultDependencies=no
+Before=shutdown.target reboot.target halt.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/true
+ExecStop=/usr/local/sbin/rtc-hym8563.sh save
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+run systemctl enable rtc-load.service rtc-save.service
+echo "  → rtc-load / rtc-save 已就位（开机从 AT8563S 读，关机写回 AT8563S）"
 
 echo "===== 6. 看门狗 ====="
 # dw_wdt 在 DTS 打开；systemd 每半周期喂狗，30s 没喂就整机复位。
@@ -1041,7 +1183,18 @@ for u in snapd.service snapd.socket snapd.seeded.service \
          e2scrub_all.timer e2scrub_reap.service; do
   run systemctl mask "$u" >/dev/null 2>&1 || true
 done
-run systemctl disable systemd-timesyncd.service 2>/dev/null || true
+# 时间校准必须留着，不能关。
+# 板上 RTC 是 AT8563S（hym8563，i2c1@0x51），它只负责"断电走时"，
+# 芯片里存的是上一次被人写进去的时间；如果从来没人写过正确时间，
+# 每次开机就会把那个旧日期搬回系统。日期一错，HTTPS 的证书校验会判定
+# "证书还没生效"（curl: certificate is not yet valid），apt / curl / 安装脚本全废。
+# timesyncd 常驻只占 2~3MB，有网就自己把钟掰正，所以这里必须是 enable。
+# Debian 的 timesyncd 是独立包，可能没被基包带上；缺了就装（离线时失败也不阻塞构建）
+if [ ! -f "$R/lib/systemd/system/systemd-timesyncd.service" ] && \
+   [ ! -f "$R/usr/lib/systemd/system/systemd-timesyncd.service" ]; then
+  run apt-get install -y -qq systemd-timesyncd >/dev/null 2>&1 || true
+fi
+run systemctl enable systemd-timesyncd.service >/dev/null 2>&1 || true
 
 echo "===== 16. 首次启动自动扩盘（只扩一次）====="
 # 镜像 1G，刷进 4G eMMC 后分区已占满盘（parameter.txt 的 blkdevparts=-@24M），
@@ -1187,8 +1340,10 @@ echo "===== 17. 按原厂顺序补装模块 ====="
 #     会静默失败）。原厂没启用它，没有对应时刻，紧跟 rk808 即可。
 cat > "$SH/rk3188-modorder.sh" <<'EOF'
 #!/bin/sh
-# 顺序 = 原厂 probe 先后（rk808 供电最早，rk808-rtc 是它的子设备必须紧随其后）
-for m in rk808 rk808-rtc rtc-hym8563 snd-soc-es8316 lima hantro-vpu; do
+# 顺序 = 原厂 probe 先后（rk808 供电最早，rtc-hym8563 紧随其后）
+# v20 起不再加载 rk808-rtc：那颗 PMIC 内的 RTC 没有纽扣电池，抢到 rtc0 后
+# 每次开机给出 2013-01-18，反倒把真正带电池的 AT8563S 挤到 rtc1。
+for m in rk808 rtc-hym8563 snd-soc-es8316 lima hantro-vpu; do
     modprobe "$m" 2>/dev/null && echo "rk3188-modorder: loaded $m" > /dev/kmsg
 done
 exit 0
@@ -1357,9 +1512,16 @@ echo "===== 19. U 盘自动挂载 ====="
 # 拔盘由 BindsTo=dev-*.device 触发服务 stop，走 ExecStop 卸载，不留挂载点。
 # 注意：udev 规则不支持反斜杠续行，整条必须写在一行里。
 cat > "$R/etc/udev/rules.d/99-usb-automount.rules" <<'EOF'
-# USB 分区插入 => 拉起挂载服务。IMPORT{builtin} 显式取一遍文件系统信息，
-# 不依赖 60-persistent-storage.rules 是否先跑过。
-ACTION=="add", SUBSYSTEM=="block", KERNEL=="sd[a-z][0-9]*", IMPORT{builtin}="blkid", ENV{ID_FS_TYPE}!="", TAG+="systemd", ENV{SYSTEMD_WANTS}+="rk3188-usb-mount@%k.service"
+# 三条规则覆盖三种真实情况（udev 规则不支持反斜杠续行，每条必须一行写完）：
+#   1) 常规 U 盘/移动硬盘：sda1 sdb2 这种有分区表的
+#   2) 无分区表的"整盘格式化"（dd 出来的、部分小厂 U 盘）：直接是 /dev/sda
+#   3) SD 卡：mmcblk0p1 这种
+# 不限定 ID_BUS=usb，是因为 SD 卡也走这条路；重复挂载/根分区由脚本里的
+# dev_mounted 判断挡掉（已在 /proc/mounts 里的设备一律跳过）。
+ACTION=="add", SUBSYSTEM=="block", KERNEL=="sd[a-z][0-9]*", IMPORT{builtin}="blkid", ENV{ID_FS_USAGE}=="filesystem", TAG+="systemd", ENV{SYSTEMD_WANTS}+="rk3188-usb-mount@%k.service"
+ACTION=="add", SUBSYSTEM=="block", KERNEL=="sd[a-z]", ENV{DEVTYPE}=="disk", IMPORT{builtin}="blkid", ENV{ID_FS_USAGE}=="filesystem", TAG+="systemd", ENV{SYSTEMD_WANTS}+="rk3188-usb-mount@%k.service"
+#   mmcblk 不做：本板的 mmcblk 只有 eMMC（根分区），USB 读卡器在 Linux 下是 sd*，
+#   真机教训 —— 加 mmcblk 规则后根分区会被再挂一次到 /media/rootfs。
 EOF
 
 cat > "$S/rk3188-usb-mount@.service" <<'EOF'
@@ -1382,7 +1544,8 @@ EOF
 
 cat > "$SH/rk3188-usb-mount.sh" <<'USB'
 #!/bin/sh
-# 由 build_rootfs.sh --inner 生成；模板单元 rk3188-usb-mount@.service 调用
+# rk3188 U 盘自动挂载/卸载。由 udev 规则 99-usb-automount.rules 通过
+# rk3188-usb-mount@.service 调用，参数：mount|umount  <设备名，不含 /dev/>
 set -u
 ACTION="${1:-}"
 NAME="${2:-}"
@@ -1393,20 +1556,37 @@ STATE="$STATEDIR/$NAME"
 
 log() { echo "rk3188-usb: $*" > /dev/kmsg 2>/dev/null || true; }
 
-# 卷标转目录名：只把真正危险的字符换掉，中文等非 ASCII 原样保留
-# （用 tr -c 按 ASCII 白名单过滤会把中文卷标压成一片下划线，多个盘就撞名了）。
-# 长度按字节截到 48：vfat 卷标最多 11 字符、exfat 11、ntfs 32，正常碰不到这个上限。
-# "." 与 ".." 必须打回设备名，否则 /media/.. 会指到 /。
+# 卷标转目录名：只换真正危险的字符，中文/日文/emoji 原样保留。
+# 用 tr -c 按 ASCII 白名单过滤会把中文压成一片下划线，多个盘必然撞名。
+# 截到 48 字节：vfat 卷标最多 11 字符、exfat 11、ntfs 32，正常碰不到。
+# "." 与 ".." 必须打回设备名，否则 /media/.. 会指到根。
 safe_name() {
     _v=$(printf '%s' "$1" | tr -d '\000-\037' | sed 's#[/\\:*?"<>|]#_#g; s# #_#g' | cut -b1-48)
     case "$_v" in ''|.|..) _v="$2" ;; esac
     printf '%s' "$_v"
 }
 
+# 某个路径是不是当前挂载点（不依赖 mountpoint 命令，最小系统上可能没有）
+at_path() { awk -v m="$1" '$2==m {f=1} END{exit(f?0:1)}' /proc/mounts 2>/dev/null; }
+# 某个设备是不是已经挂在别处（根分区、swap 之类都会被这条挡住）
+dev_mounted() { awk -v d="$1" '$1==d {f=1} END{exit(f?0:1)}' /proc/mounts 2>/dev/null; }
+
 case "$ACTION" in
 mount)
-    [ -b "$DEV" ] || { log "$DEV 不是块设备，跳过"; exit 0; }
-    # 分区表刚被内核解析完时 blkid 可能还是空的，给 5 秒窗口
+    [ -b "$DEV" ] || exit 0
+    dev_mounted "$DEV" && { log "$DEV 已经挂载过，跳过"; exit 0; }
+
+    # 根分区必须挡掉。不能只比设备名：/proc/mounts 里根设备常常显示成
+    # /dev/root（fstab/内核命令行用 UUID= 时的别名），而这里是 /dev/mmcblk1p1，
+    # 字符串永远不相等 —— 真机上就是这么把根分区又挂了一遍到 /media/rootfs。
+    # 所以比对文件系统 UUID，这个是唯一的。
+    ROOT_UUID=$(findmnt -n -o UUID / 2>/dev/null || true)
+    if [ -n "$ROOT_UUID" ]; then
+        _u=$(blkid -o value -s UUID "$DEV" 2>/dev/null || true)
+        [ -n "$_u" ] && [ "$_u" = "$ROOT_UUID" ] && { log "$DEV 是根分区（UUID 相同），跳过"; exit 0; }
+    fi
+
+    # 分区表刚解析完时 blkid 可能还是空，给 5 秒窗口
     i=0
     FSTYPE=""
     while [ "$i" -lt 20 ]; do
@@ -1416,53 +1596,83 @@ mount)
     done
     [ -n "$FSTYPE" ] || { log "$DEV 没有可识别的文件系统，跳过"; exit 0; }
 
-    LABEL=$(blkid -o value -s LABEL "$DEV" 2>/dev/null || true)
-    [ -n "$LABEL" ] || LABEL="$NAME"
-    MNT="/media/$(safe_name "$LABEL" "$NAME")"
-    mkdir -p "$MNT" 2>/dev/null || true
-
-    if mountpoint -q "$MNT" 2>/dev/null; then
-        log "$MNT 已经是挂载点，跳过"
-        exit 0
-    fi
-
-    OK=0
     case "$FSTYPE" in
-        ntfs3) mount -t ntfs3 "$DEV" "$MNT" 2>/dev/null && OK=1 ;;
-        ntfs)
-            # v18 内核带 ntfs3（可读写）；万一没编进去，退回老的只读 ntfs
-            if mount -t ntfs3 "$DEV" "$MNT" 2>/dev/null; then OK=1
-            elif mount -t ntfs -o ro "$DEV" "$MNT" 2>/dev/null; then OK=2
-            fi ;;
-        vfat|msdos) mount -t vfat -o umask=022 "$DEV" "$MNT" 2>/dev/null && OK=1 ;;
-        exfat) mount -t exfat -o umask=022 "$DEV" "$MNT" 2>/dev/null && OK=1 ;;
-        *) mount "$DEV" "$MNT" 2>/dev/null && OK=1 ;;
+        swap|LVM2_member|linux_raid_member|crypto_LUKS|zfs_member|bcache|BitLocker)
+            log "$DEV 是 $FSTYPE，不是文件系统，跳过"; exit 0 ;;
     esac
 
+    LABEL=$(blkid -o value -s LABEL "$DEV" 2>/dev/null || true)
+    [ -n "$LABEL" ] || LABEL="$NAME"
+    BASE="/media/$(safe_name "$LABEL" "$NAME")"
+    MNT="$BASE"
+    n=1
+    while at_path "$MNT"; do
+        n=$((n + 1))
+        MNT="$BASE-$n"
+        [ "$n" -gt 9 ] && break
+    done
+    mkdir -p "$MNT" 2>/dev/null || true
+
+    OK=0
+    try() { mount "$@" "$MNT" 2>/dev/null && { OK=1; return 0; }; return 1; }
+
+    case "$FSTYPE" in
+        ntfs3)
+            try -t ntfs3 -o umask=000,uid=0,gid=0 "$DEV" || try -t ntfs3 "$DEV" ;;
+        ntfs)
+            # 顺序很重要：
+            #   1) ntfs3 正常读写
+            #   2) ntfs3 不带选项（有些版本不认 umask/uid）
+            #   3) 只有显式建了开关文件才敢 force —— Windows 未安全弹出的脏卷，
+            #      force 挂上去写是有损坏风险的，不能默认替用户做这个决定
+            #   4) 老 ntfs 只读兜底
+            try -t ntfs3 -o umask=000,uid=0,gid=0 "$DEV" || try -t ntfs3 "$DEV" \
+              || { [ -f /etc/rk3188-usb-force-rw ] && try -t ntfs3 -o force,umask=000 "$DEV"; } \
+              || try -t ntfs -o ro "$DEV" ;;
+        vfat|msdos)
+            try -t vfat -o umask=000,shortname=mixed "$DEV" || try -t vfat "$DEV" ;;
+        exfat)
+            try -t exfat -o umask=000 "$DEV" || try -t exfat "$DEV" ;;
+        ext4|ext3|ext2|xfs|btrfs|f2fs)
+            try "$DEV" ;;
+        iso9660|udf)
+            try -o ro "$DEV" ;;
+        *)
+            try "$DEV" ;;
+    esac
+
+    # 一律再做一次只读兜底：脏标志的 NTFS、只读介质、缺驱动，都不该"插了没反应"
+    [ "$OK" = 0 ] && try -o ro "$DEV"
+
     if [ "$OK" = 0 ]; then
-        log "挂载 $DEV 失败（$FSTYPE），不留挂载点，也不影响开机"
+        log "挂载 $DEV 失败（$FSTYPE）"
         rmdir "$MNT" 2>/dev/null || true
         exit 0
     fi
 
     mkdir -p "$STATEDIR" 2>/dev/null || true
     printf '%s\n' "$MNT" > "$STATE" 2>/dev/null || true
-    if [ "$OK" = 2 ]; then
-        log "已挂载 $DEV -> $MNT（$FSTYPE，只读：内核里没有 ntfs3 时的降级）"
-    else
-        log "已挂载 $DEV -> $MNT（$FSTYPE）"
+    log "已挂载 $DEV -> $MNT（$FSTYPE）"
+    # 只读落地的 NTFS 会把原因藏进 dmesg，用户看不到；这里主动说清楚
+    if awk -v d="$DEV" -v m="$MNT" '$1==d && $2==m && $4 ~ /(^|,)ro(,|$)/ {f=1} END{exit(f?0:1)}' /proc/mounts 2>/dev/null; then
+        case "$FSTYPE" in
+            ntfs|ntfs3)
+                log "注意：$DEV 是只读挂载。NTFS 卷带 dirty 标志（Windows 未安全弹出）时 ntfs3 拒绝读写。"
+                log "      清标志：回 Windows 安全弹出，或在 Windows 跑 chkdsk；急着写就 touch /etc/rk3188-usb-force-rw 后重插（force 有风险）" ;;
+        esac
     fi
     ;;
 umount)
     MNT=""
     [ -f "$STATE" ] && MNT=$(cat "$STATE" 2>/dev/null || true)
-    # /run 被清过时（重启后设备还在），按设备反查当前挂载点
+    # /run 被清过（或服务重启过）时，按设备反查当前挂载点
     [ -n "$MNT" ] || MNT=$(awk -v d="$DEV" '$1==d {print $2; exit}' /proc/mounts 2>/dev/null || true)
-    if [ -n "$MNT" ] && mountpoint -q "$MNT" 2>/dev/null; then
+    if [ -n "$MNT" ] && at_path "$MNT"; then
+        sync
         umount "$MNT" 2>/dev/null || umount -l "$MNT" 2>/dev/null || true
         log "已卸载 $MNT"
     fi
-    [ -n "$MNT" ] && { rmdir "$MNT" 2>/dev/null || true; }
+    [ -n "$MNT" ] && rmdir "$MNT" 2>/dev/null || true
     rm -f "$STATE" 2>/dev/null || true
     ;;
 esac

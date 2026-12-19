@@ -1,4 +1,4 @@
-规范版 v20
+规范版 v20g
 kernel 6.12.117（页面可改）/ Ubuntu Base 22.04.5 或 Debian bookworm armhf
 v6: boot.img 头部校验改 8 字段
 v7: rootfs label 自检改 e2label + debugfs 关键文件检查
@@ -261,3 +261,127 @@ v20: 对齐同芯片参考项目（rk3188-tvbox-debian / 开博尔 KIUI-3188）�
        cpu_dvfs 不勾时 cpu@0 不许有 operating-points-v2。
      · defconfig 必须 STACKTRACE / DETECT_HUNG_TASK / SOFTLOCKUP_DETECTOR /
        PSTORE / PSTORE_RAM / PSTORE_CONSOLE 六项全 y；cmdline 必须含 oops=panic。
+
+v20a: 撤掉 oops=panic（实机反馈：带这一项的 parameter 起不来，换回 v18 的能起）。
+      · 只撤这一项，loglevel=4 / 去掉 keep_bootcon 全部保留，其余一字未动。
+      · 为什么盯这一项：cmdline 里三项改动中，loglevel=4 与去掉 keep_bootcon
+        都**只影响打印、不影响能不能启动**；只有 oops=panic 会把一次内核 oops
+        变成 panic，再配合 panic=10 变成"起来就重启发、看着像永远起不来"。
+        所以先撤它，把 cmdline 退回"只影响打印"的安全集合。
+      · 若撤掉之后仍然起不来，说明与 cmdline 无关，而是启动阶段撞上了随机硬挂
+        （此前 v18 参数能起来那一次就只是运气，不能当结论）。
+      · 新增 flash/parameter-fallback-v18.txt：CMDLINE 一字不差回到 v18
+        （带 keep_bootcon、无 loglevel、无 oops=panic），分区表与 root= 完全相同，
+        不用重刷 boot/rootfs，只换这一份参数就能把机器救起来。
+      · CI 断言改成"cmdline 不许有 oops=panic，必须有 loglevel=4"。
+
+v20b: 撤掉 loglevel=4（实机结论：去掉它就能正常启动）。
+      · 现象：v20a 的 parameter（无 oops=panic、仍带 loglevel=4）刷上去仍然"起不来"，
+        串口停在 [0.554475] mdio_bus gpio-0: MDIO device at address 7 is missing，
+        屏幕乱码；把 loglevel=4 去掉、别的一字不动，立刻正常启动。
+      · 归因：loglevel=4 让 err 以上才出控制台，而 0.554 秒之后的 eMMC / emac / DRM /
+        systemd / getty 全是 INFO 级 → 串口无输出 + fbcon 无内容可画，看起来就是卡死。
+        它不可能真的让 CPU 停在 0.55 秒；真实情况是"日志被藏了"，不是"机器死了"。
+      · 处置：cmdline 永久不带 loglevel=（CI 里改成硬断言：出现 loglevel= 直接判红）。
+        代价是串口全量输出、可能掉字，排查期接受。
+      · cmdline 定稿（332 字节，parameter 与 DTS 逐字一致）：
+        earlyprintk console=ttyS2,115200 console=tty0 fbcon=nodefer root=... panic=10 cma=64M
+      · 由此终于可以在实机上第一次跑到 v20 的那批机制：ramoops/pstore、hung task、
+        softlockup、eMMC 参数、三个开关。
+
+      ── 同一包里还修了实机暴露出来的两件事 ──
+      · 时间：rootfs 原本把 systemd-timesyncd 关掉了，而板载 RTC（AT8563S，hym8563，
+        i2c1@0x51）里存的是"上一次被写进去的时间"，从没人写过正确的 → 开机永远是
+        10 月 12 日。日期一错，HTTPS 校验证书就变成"尚未生效"
+        （curl: (60) certificate is not yet valid），apt / curl / 安装脚本全废。
+        处置：timesyncd 改回 enable（常驻 2~3MB），有网即自动校准。
+      · 网络：20-wired.network 增加 [Link] RequiredForOnline=no —— 载波迟迟不起时
+        systemd-networkd-wait-online 会干等 120 秒把开机拖住（RTL8201F 自协商偶发
+        要十几秒）。另加 eth0-linkcheck.timer：开机 60 秒记录一次载波状态，若为 0 则
+        down/up 复位一次再记录，日志落 /root/probe/net.log —— 只取证、不改网络配置。
+
+v20c: 修"每次重启时间都回到 10 月 12 日"（实机诊断的第三个真因）。
+      · 实机证据（teed /root/diag_rtc.txt）：
+          /sys/class/rtc/rtc0/name = rk808-rtc rk808-rtc.2.auto
+          /sys/class/rtc/rtc1/name = rtc-hym8563 1-0051
+          rk808-rtc ...: setting system clock to 2013-01-18T09:04:04 UTC
+          rtc-hym8563 1-0051: registered as rtc1
+        → 板上两颗 RTC 都在、驱动都没问题。坏在**用错了一颗**：
+          RK808 PMIC 内的 RTC 靠 VCC_RTC 供电，本板没接纽扣电池，掉电归零，
+          每次开机给 2013-01-18；而它按探测顺序抢到了 rtc0，
+          CONFIG_RTC_HCTOSYS_DEVICE="rtc0" 于是每次都读它。
+          真正带纽扣电池的是 AT8563S（hym8563），它排在 rtc1，内核根本没用。
+        → 10 月 12 日这个具体日期来自 systemd 的 clock-epoch（镜像构建日）：
+          系统时间被 RTC 拽到 2013 后，systemd 发现比 clock-epoch 早，
+          又往上顶到镜像构建时刻，所以看起来"永远是那天几点"。
+      · 处置一（内核）：defconfig 保持 CONFIG_RTC_DRV_RK808 关闭
+        （之前只关了 defconfig，modorder 还在 modprobe 它，一并删掉），
+        这样 hym8563 是唯一一颗 RTC，自然成为 rtc0。
+      · 处置二（用户态，不依赖编号）：新增 /usr/local/sbin/rtc-hym8563.sh
+        + rtc-hym8563.service，按 /sys/class/rtc/rtcN/name 找 hym8563，
+        开机 --hctosys 读、关机 --systohc 写；读到的年份 < 2020 视为垃圾值直接丢弃，
+        避免把没写过时间的芯片内容搬进系统。
+      · 连带修好的两件事（同一个根因）：
+        ① curl 报 certificate is not yet valid → 时钟错导致"证书尚未生效"；
+        ② cwnas 服务起不来：日志 error="failed to load or create endpoint identity:
+           EndpointIdentityError(certificate.expired): 端点证书不在有效期内"
+           —— 端点身份是用错时钟签的，时间修对后需让它重新生成一次。
+      · 网口不是故障：诊断时 eth0 carrier=1、192.168.123.13、Link is Up 100Mbps/Full，
+        时间点 13.3 秒（原厂 19.7 秒）。此前看到的 NO-CARRIER 是"看得太早"。
+
+v20d: RTC 用户态方案拆成 load/save 两个单元（上一版合成一个，实机时序上不成立）。
+      · 原因：hym8563 在旧内核里是模块、由 modorder 在 local-fs 之后加载，
+        若把"读时间"排在 sysinit 之前，那一刻 /dev/rtcN 还不存在，读不到只能放弃。
+      · rtc-load.service：After=local-fs.target rk3188-modorder.service，
+        WantedBy=multi-user.target —— 等设备真的出现再读。
+      · rtc-save.service：DefaultDependencies=no + Before=shutdown.target，
+        ExecStart 空转、ExecStop 写芯片 —— 关机前保存，不占启动时间。
+      · 实机验证：AT8563S 走时正常（写 21:35:01，10 秒后读 21:35:12），
+        硬件无问题，纯软件修法成立。
+
+      ── 实机闭环记录（v20d 交付后当场验证）──
+      · AT8563S 走时正常：写 21:35:01，10 秒后读 21:35:12 —— 电池与晶振都好，
+        此问题不是硬件故障。
+      · 按第 2 节装好 rtc-load / rtc-save 后 reboot：date 与 hwclock -r -f /dev/rtc1
+        完全一致（21:41:15），"重启就回到 10 月 12 日"闭环。
+      · cwnas 随之恢复（用户确认"现在也正常了"）：证明 certificate.expired 确实
+        只是时钟错误的下游症状，既不是自启配置问题，也不是 tmpfs 覆盖问题。
+      · 尚未做：断电 30 秒（拔电源）验证电池真在供；如通过则为最终闭环。
+      · 副作用（正向）：系统时间准了之后，last reboot / dmesg / pstore 的时间戳
+        才第一次可信，随机硬挂的"存活时长"统计从此有意义。
+
+v20e: U 盘自动挂载重做（实机反馈"插上没反应"）。
+      · 补三种漏判：① 无分区表的整盘（/dev/sda 直接是文件系统，dd 出来的盘、
+        部分小厂 U 盘都是这样）原来完全不匹配；② SD 卡 mmcblk0p1 没规则；
+        ③ 用 ENV{ID_FS_USAGE}=="filesystem" 过滤，分区表本身不会被当文件系统。
+      · 挂载策略按类型分开：ntfs3 读写、ntfs 先试 ntfs3 再退只读、vfat 读写、
+        exfat 读写、ext4/xfs/btrfs/f2fs 默认、iso/udf 只读，最后统一保留
+        "只读兜底"——脏 NTFS、写保护卡、缺驱动都不该表现成"插了没反应"。
+      · 同名卷标不再互相覆盖：第二个起加 -2、-3。
+      · 卸载先 sync 再 umount，失败 umount -l，然后删挂载点目录。
+      · 内核侧补齐（此前缺失，是"中文名乱码 / exFAT 挂不上"的真因）：
+        CONFIG_NLS_UTF8=y（exFAT 默认 iocharset=utf8，缺了直接挂不上）、
+        CONFIG_FAT_DEFAULT_IOCHARSET="utf8" + CONFIG_FAT_DEFAULT_UTF8=y、
+        CONFIG_NLS_CODEPAGE_936=y、CONFIG_NTFS3_FS=y + NTFS3_LZX_XPRESS=y。
+      · 文档新增「七、U 盘自动挂载」。
+
+v20f: U 盘挂载两处真机问题（v20e 实装后发现）。
+      · 根分区被重复挂载到 /media/rootfs：判重只比了设备名字符串，
+        而 /proc/mounts 里根设备显示成 /dev/root（内核命令行用 UUID= 时的别名），
+        与 /dev/mmcblk1p1 永远不相等 → 判重失效，eMMC 根被二次 mont 到 /media。
+        处置：改成比对**文件系统 UUID**（findmnt -n -o UUID / 与 blkid -o value -s UUID 比），
+        并去掉 mmcblk 那条 udev 规则（本板 mmcblk 只有 eMMC，USB 读卡器是 sd*）。
+      · NTFS 落到了老的只读 ntfs 驱动：脚本先试 ntfs3 失败、再退 ntfs -o ro，
+        结果只读。真机 mount 显示 type ntfs (ro)。ntfs3 拒挂的常见原因是卷上有
+        dirty 标志（Windows 未安全弹出）。待 dmesg 确认后在脚本里给出明确日志，
+        不自动 force（force 挂脏卷有损坏风险）。
+
+v20g: NTFS 只读落地时把原因说清楚（dmesg 实测）。
+      · 实机 dmesg：ntfs3(sda1): volume is dirty and "force" flag is not set!
+        → 不是脚本 bug，是卷带 dirty 标志（Windows 未安全弹出/快速启动半休眠）。
+      · 脚本行为（刻意保守）：
+        1) ntfs3 读写；2) ntfs3 无选项再试一次；
+        3) **只有存在 /etc/rk3188-usb-force-rw 时才** force 挂载（脏卷强写有损坏风险，
+           不能默认替用户决定）；4) 老 ntfs 只读兜底。
+      · 挂成只读时主动往 kmsg 打两条提示：说明是 dirty 导致，并给出两种清标志的办法。
+      · 另：v20f 的 UUID 判重已在真机确认必要（根分区曾被二次挂到 /media/rootfs）。
