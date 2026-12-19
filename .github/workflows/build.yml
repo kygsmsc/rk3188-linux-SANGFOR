@@ -329,8 +329,8 @@ jobs:
           if printf '%s' "$A" | grep -q 'keep_bootcon'; then
             echo "❌ cmdline 里还留着 keep_bootcon（早期控制台与 ttyS2 会双写，串口掉字）"; exit 1
           fi
-          if ! printf '%s' "$A" | grep -q 'loglevel=4'; then
-            echo "❌ cmdline 里没有 loglevel=4（boot 阶段 INFO 会灌爆 115200 的串口）"; exit 1
+          if printf '%s' "$A" | grep -q 'loglevel='; then
+            echo "❌ cmdline 里又出现 loglevel=（v20 就是因为它把启动日志全压掉，看起来像卡死）"; exit 1
           fi
           echo "✅ cmdline 一致，${#A} 字节（mkbootimg cmdline 上限 512）"
 
@@ -379,10 +379,15 @@ jobs:
           grep -qF '&cpu0 { /delete-property/ operating-points-v2; };' "$W" \
             && ok "cpu_dvfs 不勾时会在构建期删 OPP" || say "构建期缺 cpu_dvfs 的处理"
 
-          # 5) ramoops 节点必须在，且 cmdline 有 oops=panic
+          # 5) ramoops 节点必须在；cmdline 必须**没有** oops=panic 和 loglevel=
+          #    实机结论：带 loglevel=4 的 parameter 刷上去"起不来"，把 loglevel=4 去掉、
+          #    其余不动，就能正常启动。loglevel 只控"往控制台打"，物理上不可能让机器停在
+          #    0.55 秒；真实情况是它把 0.554 秒之后的全部启动日志压掉了，屏幕上没有任何
+          #    东西可画 → 人看着就是"卡死"。所以这一项永久撤掉，启动日志全量可见。
           grep -q 'compatible = "ramoops"' /tmp/dts.clean && ok "ramoops 节点在位" || say "DTS 里没有 ramoops 节点（pstore 后端没接线）"
           A=$(sed -n 's/^CMDLINE:\(.*\)$/\1/p' flash/parameter.txt | head -1)
-          printf '%s' "$A" | grep -q 'oops=panic' && ok "cmdline 含 oops=panic" || say "cmdline 缺 oops=panic"
+          if printf '%s' "$A" | grep -q 'oops=panic'; then say "cmdline 里又有 oops=panic 了（上一版就是它导致起不来）"; else ok "cmdline 无 oops=panic"; fi
+          if printf '%s' "$A" | grep -q 'loglevel='; then say "cmdline 里又混进 loglevel= 了"; else ok "cmdline 无 loglevel（启动日志全量可见）"; fi
 
           # 6) 三个探针必须在 defconfig 里打开（否则死机还是零证据）
           for k in CONFIG_STACKTRACE CONFIG_DETECT_HUNG_TASK CONFIG_SOFTLOCKUP_DETECTOR \
@@ -971,7 +976,7 @@ jobs:
           看门狗   : dw_wdt + systemd，30s 不喂狗整机复位（RebootWatchdogSec=5min 兜底）
           网口     : ARC EMAC 接收环 128→192 + 收包长度校验 + 重启后重写 BD 基址
                      （长时间满速下载不再 "restarting stalled EMAC"，硬挂降级为卡顿）
-          串口     : 去掉 keep_bootcon（早期控制台与 ttyS2 双写会掉字）+ loglevel=4
+          串口     : 去掉 keep_bootcon（早期控制台与 ttyS2 双写会掉字）+ 不加 loglevel（启动日志全量可见）
                      完整启动日志仍在 dmesg 里，dmesg -w 可看
           抢占     : CONFIG_PREEMPT=y（驱动长循环不再冻住整机）
           音频     : 首次开机设 90% 音量并落盘，之后按落盘值恢复（本板只有 3.5mm 耳机口）
