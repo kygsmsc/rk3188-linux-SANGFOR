@@ -1,4 +1,4 @@
-规范版 v17
+规范版 v18
 kernel 6.12.117（页面可改）/ Ubuntu Base 22.04.5 或 Debian bookworm armhf
 v6: boot.img 头部校验改 8 字段
 v7: rootfs label 自检改 e2label + debugfs 关键文件检查
@@ -119,3 +119,37 @@ v17: 首次启动自动扩容（只做一次）。
      · 审计新增两项：service 必须已 enable（multi-user.target.wants 软链）、
        unit 必须带 ConditionPathExists=!/var/lib/rk3188/rootfs-grown。
        正反例单测通过。脚本与 unit 里 systemctl enable 之后补手工软链兜底。
+
+v18: 六处收口。内核只新增符号，发行版与分区逻辑一行未动。
+     · 看门狗真正生效：/etc/systemd/system.conf.d/50-watchdog.conf 的键名
+       RuntimeWatchdogUSec / RebootWatchdogUSec 改成 RuntimeWatchdogSec /
+       RebootWatchdogSec。systemd 249 的 [Manager] 段没有 *USec 这两个键，写了
+       只打一行 "Unknown key name ... ignoring" 然后丢掉 —— v17 及之前看门狗从头到尾
+       没启用，日志里就那一条 warning，不细看发现不了。同时开 CONFIG_WATCHDOG_SYSFS=y，
+       /sys/class/watchdog/watchdog0/{state,timeout,identity} 可读，能确认真的在跑。
+     · modorder 删掉 dwmac-rk：它是 stmmac 的 glue（给 rk3288），本板以太网是内建
+       arc emac（rockchip_emac 10204000.ethernet，CONFIG_EMAC_ROCKCHIP=y），
+       modprobe 会成功但绑不上任何设备，每次开机白加载一个模块。原厂 2.30s 那条
+       以太网就是 emac，initcall 阶段已完成，不需要用户态补装。
+     · 补 rk808 内置 RTC：CONFIG_RTC_DRV_RK808。模块名以 Kconfig 为准是 rk808-rtc.ko
+       （不是 rtc-rk808，写错 modprobe 静默失败），排在 rk808 之后（MFD 子设备依赖）。
+       原厂没启用它，无对应时刻，不影响 hym8563 及之后的原厂时序。
+     · U 盘自动挂载：udev 规则只发 TAG+="systemd" + SYSTEMD_WANTS，真正 mount 交给
+       rk3188-usb-mount@.service。不用 RUN+= 是因为 systemd-udevd 的事件跑在独立
+       mount namespace（MountFlags=slave），在那里 mount 不进主命名空间 ——
+       dmesg 干干净净、/media 却是空的，极难排查。挂载点 /media/<卷标>，
+       卷标里 / \ : * ? " < > | 与空格换成 _，中文原样保留（tr -c 的 ASCII 白名单
+       会把中文压成一片下划线、多个盘必然撞名），. / .. / 空卷标退化成设备名，
+       防 /media/.. 指到 /。拔盘靠 BindsTo=dev-*.device 触发服务 stop 走 ExecStop 卸载。
+     · NTFS 可读写：CONFIG_NTFS3_FS=y + CONFIG_NLS_UTF8=y。6.12 里 CONFIG_NTFS_FS
+       已退化成 "select NTFS3_FS" 的兼容壳，老的只读 ntfs 驱动不存在了；NLS_UTF8
+       缺了会 "unable to load NLS charset" 挂不上。
+     · 音频出厂音量：chroot 里没有声卡，alsactl store 只能放到首次开机。新增
+       rk3188-audio.sh + 两个条件互斥的 unit（init 在无 state 时跑、restore 在有 state
+       时跑）。首启设 Headphone / Headphone Mixer / DAC 90%，打开 DAC→耳机两路、
+       关掉 Line-in 两路，然后 store；之后每次开机 restore，用户自己 store 过的值优先。
+       脚本只在 'Headphone' 真的设上时才 store —— 否则会把"card 刚注册、mixer 未就绪"
+       时的芯片默认值固化，之后永远走 restore，这台机器就永久没声音。
+     · 审计新增六项：看门狗键名必须是 Sec（含 USec 直接判死）、modorder 不许有
+       dwmac-rk、audio 两个 unit 必须 enable、usb 规则必须走 SYSTEMD_WANTS 且不许
+       RUN+=、新增文件齐全性。正例（干跑产物）与四个反例单测全部按预期。

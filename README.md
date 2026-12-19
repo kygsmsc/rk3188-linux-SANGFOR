@@ -117,7 +117,8 @@ cpufreq-dt 就不会选它，`vdd_arm` 也不会走到对应电压，重启后�
 ```
 一层 公用层       环境变量、下载与 sha256 校验、建 ext4、qemu-arm-static、挂载、发货前审计
 二层 --inner      chroot 内：apt 源与基础包、发行版精简、串口/网络/看门狗、
-                  性能与内存十二项调优、模块补装、SSH
+                  性能与内存十二项调优、首次开机自动扩盘、模块补装（按原厂时刻）、
+                  音频出厂音量、U 盘自动挂载、SSH
 三层 主流程       拉包 → 建镜像 → 挂载 → 进 chroot 跑自己（--inner）→ 装内核模块 →
                   写构建戳 → 容量检查 → 审计 → 卸载 → e2fsck
 ```
@@ -230,6 +231,21 @@ Releases 的说明正文就是包内那份 `构建说明.txt` 再加 `sha256 / �
 新建的 release 默认会被 GitHub 标成 latest，手上只会有一套包时正好；
 同时挂多档位对照包时，想要哪一套当"推荐版"在页面上手动点一下即可。
 
+## v18 新增（相对 v17）
+
+| 项 | 做法 | 板上怎么验 |
+|---|---|---|
+| 看门狗真正生效 | `50-watchdog.conf` 键名从 `*USec` 改成 `*Sec`（旧写法被 systemd 静默忽略）；同时 `CONFIG_WATCHDOG_SYSFS=y` | `systemctl show -p RuntimeWatchdogUSec` 不是 0；`cat /sys/class/watchdog/watchdog0/state` 为 `active` |
+| modorder 去掉空转模块 | 本板以太网是内建 arc emac，`dwmac-rk` 是 stmmac 的 glue（给 rk3288），绑不上任何设备 | `dmesg` 里搜 `rk3188-modorder`，不再出现 `dwmac-rk` |
+| 补上 PMIC 自带的 RTC | `CONFIG_RTC_DRV_RK808`，模块名以 Kconfig 为准是 `rk808-rtc.ko`，紧跟 `rk808` 加载 | `ls /dev/rtc*`，应有 `rtc0`(hym8563) 与 `rtc1`(rk808) |
+| U 盘自动挂载 | udev 只发 `SYSTEMD_WANTS`，真正挂载在 `rk3188-usb-mount@.service` 里做；挂到 `/media/<卷标>`，拔盘自动卸载 | 插盘后 `ls /media`；拔掉后目录消失 |
+| NTFS 可读写 | `CONFIG_NTFS3_FS=y` + `CONFIG_NLS_UTF8=y`（6.12 的 `CONFIG_NTFS_FS` 已退化成 select ntfs3 的兼容壳） | `mount` 输出里该分区显示 `type ntfs3` |
+| 音频出厂音量 | 首启设 90% 并 `alsactl store`，之后每次开机 restore；用户自己 `alsactl store` 后以用户值为准 | `amixer -c 0 sget Headphone` 不是 0%；`ls /var/lib/alsa/asound.state` |
+
+看门狗和音频都挂在 `multi-user.target` 之前、`rk3188-modorder.service` 之后，
+与原厂"供电(rk808 0.71s) → 时钟/显示 → 存储 → 音频(2.88s) → GPU(4.89s)"的先后一致；
+`=y` 那批（dw-mci、8250、i2c-rk3x、rk808、dw_wdt、drm/vop、emac）仍由内核 initcall 层级决定，改动不了也不需要改。
+
 ## 刷写
 
 1. 进 loader 模式（按住 reset 上电，或短接），用 `RKDevTool` / `upgrade_tool`；
@@ -246,10 +262,9 @@ Releases 的说明正文就是包内那份 `构建说明.txt` 再加 `sha256 / �
 
 ## 已知事项
 
-- 看门狗 `dw_wdt` 在 DTS 里打开、systemd 按 30s 喂狗；串口会有一行
+- 看门狗 `dw_wdt` 在 DTS 里打开，systemd 按 `RuntimeWatchdogSec=30s` 喂狗；串口会有一行
   `dw_wdt 2004c000.watchdog: No valid TOPs array specified`，这是该 IP 无 TOP 表的常规告警，
+  驱动会自动 fallback 到 2 的幂档，实际超时通常落到 **44.7s**（`cat /sys/class/watchdog/watchdog0/timeout` 可读回），
   不影响计数与复位。
 - 1.6GHz 档在原厂是 `suspend freq`，对多数片子属边缘档。若遇到开机初期重负载下卡死，
   先把 `cpu_max_mhz` 设成 `1416` 出一版对照。
-- `CONFIG_WATCHDOG_SYSFS` 在上游默认未开，本树未改：`/sys/class/watchdog/watchdog0/` 下
-  没有 `timeout/bootstatus`。要做"上次是不是看门狗复位"的验尸，需另开该符号重编。

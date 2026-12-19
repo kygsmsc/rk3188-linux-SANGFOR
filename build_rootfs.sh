@@ -343,9 +343,54 @@ audit_rootfs() {
            usr/local/sbin/cpu-governor.sh etc/sysctl.d/99-lowmem.conf \
            usr/local/sbin/dns-sync.sh etc/systemd/system/rk3188-dns-sync.service \
            etc/systemd/system/rk3188-dns-sync.timer \
-           usr/local/sbin/grow-rootfs.sh etc/systemd/system/rk3188-growfs.service; do
+           usr/local/sbin/grow-rootfs.sh etc/systemd/system/rk3188-growfs.service \
+           etc/udev/rules.d/99-watchdog.rules \
+           etc/systemd/system.conf.d/50-watchdog.conf \
+           usr/local/sbin/rk3188-audio.sh \
+           etc/systemd/system/rk3188-audio-init.service \
+           etc/systemd/system/rk3188-audio-restore.service \
+           usr/local/sbin/rk3188-usb-mount.sh \
+           etc/systemd/system/rk3188-usb-mount@.service \
+           etc/udev/rules.d/99-usb-automount.rules; do
     [ -e "$MNT/$f" ] || { echo "❌ 缺 /$f"; FAIL=1; }
   done
+  # 看门狗：键名必须是 Sec。写成 RuntimeWatchdogUSec 时 systemd 249 会
+  # "Unknown key name ... ignoring" 静默丢掉，看门狗等于没开（v17 的真 bug）。
+  local WCF="$MNT/etc/systemd/system.conf.d/50-watchdog.conf"
+  if [ -f "$WCF" ]; then
+    if ! grep -q '^RuntimeWatchdogSec=' "$WCF"; then
+      echo "❌ 看门狗缺 RuntimeWatchdogSec=（旧写法 USec 会被 systemd 静默忽略）"
+      FAIL=1
+    fi
+    if ! grep -q '^RebootWatchdogSec=' "$WCF"; then
+      echo "❌ 看门狗缺 RebootWatchdogSec="
+      FAIL=1
+    fi
+    if grep -q 'WatchdogUSec' "$WCF"; then
+      echo "❌ 看门狗配置里还留着 *USec 旧键名，会被静默忽略"
+      FAIL=1
+    fi
+  fi
+  # modorder 里不许再出现 dwmac-rk：本板以太网是内建的 arc emac，
+  # dwmac-rk 是 stmmac 的 glue（给 rk3288），加载了也不绑任何设备。
+  if grep -q 'dwmac-rk' "$MNT/usr/local/sbin/rk3188-modorder.sh" 2>/dev/null; then
+    echo "❌ modorder 里还有 dwmac-rk（本板用内建 arc emac，这条是空转）"
+    FAIL=1
+  fi
+  # 音频的两个 unit 条件互补，必须都挂了 multi-user.target.wants
+  for u in rk3188-audio-init.service rk3188-audio-restore.service; do
+    [ -L "$MNT/etc/systemd/system/multi-user.target.wants/$u" ] \
+      || { echo "❌ $u 没被 enable（缺 multi-user.target.wants 软链）"; FAIL=1; }
+  done
+  # U 盘自动挂载：udev 规则必须把事件转给 systemd（不能写成 RUN+=mount）
+  if [ -f "$MNT/etc/udev/rules.d/99-usb-automount.rules" ]; then
+    grep -q 'SYSTEMD_WANTS' "$MNT/etc/udev/rules.d/99-usb-automount.rules" \
+      || { echo "❌ usb-automount 规则没走 SYSTEMD_WANTS（udev 的 RUN 里 mount 不进主命名空间）"; FAIL=1; }
+    if grep -q 'RUN+=' "$MNT/etc/udev/rules.d/99-usb-automount.rules"; then
+      echo "❌ usb-automount 规则里出现 RUN+=（mount 会被 udev 的 mount namespace 吞掉）"
+      FAIL=1
+    fi
+  fi
   # 首次启动自动扩盘：服务必须已 enable（multi-user.target.wants 下的软链），
   # 否则刷完还是 1G，用户还得手动跑一次
   [ -L "$MNT/etc/systemd/system/multi-user.target.wants/rk3188-growfs.service" ] \
@@ -761,10 +806,17 @@ echo "===== 6. 看门狗 ====="
 cat > "$R/etc/udev/rules.d/99-watchdog.rules" <<'EOF'
 KERNEL=="watchdog0", SYMLINK+="watchdog"
 EOF
+# 键名必须写 Sec，不能写 USec。systemd 的 Manager 段里没有 RuntimeWatchdogUSec /
+# RebootWatchdogUSec 这两个键（那是旧文献里的误写），写了会被
+# "Unknown key name ... ignoring" 静默丢掉 —— 表现就是看门狗从头到尾没启用，
+# 而且日志里只有一条 warning，不细看根本发现不了。
 cat > "$R/etc/systemd/system.conf.d/50-watchdog.conf" <<'EOF'
 [Manager]
-RuntimeWatchdogUSec=30s
-RebootWatchdogUSec=5min
+# 30s 内没人喂狗，整机复位。dw_wdt 的 TOPs 是 2 的幂档，
+# 内核会取「不小于请求值的最小档」，实机上通常落到 44.7s，属正常。
+RuntimeWatchdogSec=30s
+# 重启卡住时 5min 兜底复位
+RebootWatchdogSec=5min
 EOF
 
 echo "===== 7. 性能：CPU governor（${GOVERNOR}）====="
@@ -1113,13 +1165,24 @@ mkdir -p "$S/multi-user.target.wants"
 
 echo "===== 17. 按原厂顺序补装模块 ====="
 # 原厂 TTL（见 docs/技术参考.md 第一节）的 probe 时刻：
-#   rk808 0.71s → vmac/以太网 2.30s → hym8563 2.79s → es8316 2.88s → mali 4.89s → vpu 5.73s
+#   rk808 0.71s → 以太网 2.30s → hym8563 2.79s → es8316 2.88s → mali 4.89s → vpu 5.73s
 # 内建（=y）那批的顺序由内核 initcall 层级和链接顺序决定，DT/用户态都改不了，
 # 这里只负责"配成 =m 的模块按原厂先后加载"，所以顺序严格照上面的时刻排。
+#
+# 两处与原厂时刻表的差别，都是取证后的修正：
+#   · 原厂 2.30s 那条以太网是本板的 arc emac（rockchip_emac 10204000.ethernet），
+#     驱动 CONFIG_EMAC_ROCKCHIP=y 内建，initcall 阶段已经 probe 完，
+#     不需要也不应该由用户态补装。此前队列里排的 dwmac-rk 是 stmmac 的 glue
+#     （给 rk3288 用的），本板没有对应设备节点，modprobe 成功但不会绑定任何
+#     硬件 —— 每次开机白加载一个模块，v18 删掉。
+#   · rk808-rtc 是本版新编出来的（CONFIG_RTC_DRV_RK808）。它是 rk808 MFD 的
+#     子设备，必须排在 rk808 之后；模块名以 Kconfig 的
+#     "module will be called rk808-rtc" 为准（不是 rtc-rk808，写错 modprobe
+#     会静默失败）。原厂没启用它，没有对应时刻，紧跟 rk808 即可。
 cat > "$SH/rk3188-modorder.sh" <<'EOF'
 #!/bin/sh
-# 顺序 = 原厂 probe 先后（rk808 供电最早，dwmac-rk 原厂 2.30s 早于 rtc/codec）
-for m in rk808 dwmac-rk rtc-hym8563 snd-soc-es8316 lima hantro-vpu; do
+# 顺序 = 原厂 probe 先后（rk808 供电最早，rk808-rtc 是它的子设备必须紧随其后）
+for m in rk808 rk808-rtc rtc-hym8563 snd-soc-es8316 lima hantro-vpu; do
     modprobe "$m" 2>/dev/null && echo "rk3188-modorder: loaded $m" > /dev/kmsg
 done
 exit 0
@@ -1141,6 +1204,129 @@ WantedBy=multi-user.target
 EOF
 run systemctl enable rk3188-modorder.service
 
+echo "===== 17b. 音频出厂音量（首次开机设定，之后按落盘值恢复）====="
+# 不在构建时 alsactl store：chroot 里没有声卡，amixer 拿不到 card0，必然失败。
+# 所以拆成两步——
+#   首次开机：设一遍出厂音量，然后 alsactl store 落到 /var/lib/alsa/asound.state
+#   以后每次：从那个文件 restore
+# 用户自己 amixer 调过之后执行 alsactl store，则下次开机恢复的是用户值，
+# 出厂值只在"第一次"生效一次，不会被反复覆盖。
+# 控件名按本板实测的 es8316 simple controls 来（用户板上 amixer -c 0 scontrols 的原文）。
+cat > "$SH/rk3188-audio.sh" <<'AUDIO'
+#!/bin/sh
+# 由 build_rootfs.sh --inner 生成
+#   init    首次开机：设出厂音量 + alsactl store
+#   restore 之后每次：从 /var/lib/alsa/asound.state 恢复
+set -u
+MODE="${1:-init}"
+CARD="${AUDIO_CARD:-0}"
+STATE="${AUDIO_STATE:-/var/lib/alsa/asound.state}"
+
+log() { echo "rk3188-audio: $*" > /dev/kmsg 2>/dev/null || true; }
+
+# 声卡由 snd-soc-es8316 模块注册，modorder 之后才出现。等它，别抢跑。
+i=0
+while [ "$i" -lt 60 ]; do
+    [ -e "/proc/asound/card$CARD" ] && break
+    i=$((i + 1))
+    sleep 1
+done
+[ -e "/proc/asound/card$CARD" ] || { log "card$CARD 没出现，跳过"; exit 0; }
+
+case "$MODE" in
+init)
+    # card 出现 ≠ mixer 控件注册完，再等 scontrols 能用（最多 20s）
+    j=0
+    while [ "$j" -lt 20 ]; do
+        amixer -c "$CARD" scontrols >/dev/null 2>&1 && break
+        j=$((j + 1)); sleep 1
+    done
+    # 只动播放这一路；Capture/ALC 保持芯片默认（录音本来就通，别去改它的增益）
+    SET_OK=0
+    if amixer -c "$CARD" sset 'Headphone' 90% >/dev/null 2>&1; then
+        SET_OK=1
+    fi
+    amixer -c "$CARD" sset 'Headphone' unmute 2>/dev/null || true
+    for c in 'Headphone Mixer' 'DAC'; do
+        amixer -c "$CARD" sset "$c" 90% 2>/dev/null || true
+    done
+    # DAC 混进耳机这路必须开，否则 DAC 在跑、耳机没声（本板无板载喇叭，只有 3.5mm）
+    for c in 'Left Headphone Mixer Left DAC' 'Right Headphone Mixer Right DAC'; do
+        amixer -c "$CARD" sset "$c" on 2>/dev/null || true
+    done
+    # Line-in 混进耳机这路关掉，不然底噪跟着进来
+    for c in 'Left Headphone Mixer LLIN' 'Right Headphone Mixer RLIN'; do
+        amixer -c "$CARD" sset "$c" off 2>/dev/null || true
+    done
+    # 关键：只有真设上了才落盘。否则会把"控件还没就绪时的芯片默认值"固化成永久状态，
+    # 之后每次开机都走 restore，永远补不回来 —— 一台机器只错一次就永久错。
+    if [ "$SET_OK" != 1 ]; then
+        log "Headphone 控件未就绪，本次不写状态，下次开机会再试"
+        exit 0
+    fi
+    mkdir -p "$(dirname "$STATE")" 2>/dev/null || true
+    if alsactl -f "$STATE" store 2>/dev/null; then
+        log "出厂音量已写入 $STATE"
+    else
+        log "alsactl store 失败：本次开机的音量仍有效，下次开机会再试"
+    fi
+    ;;
+restore)
+    [ -f "$STATE" ] || { log "$STATE 不存在，跳过"; exit 0; }
+    if alsactl -f "$STATE" restore 2>/dev/null; then
+        log "已从 $STATE 恢复音量"
+    else
+        log "alsactl restore 失败，沿用芯片默认值"
+    fi
+    ;;
+esac
+exit 0
+AUDIO
+chmod +x "$SH/rk3188-audio.sh"
+
+# 两个 unit 的条件互补：state 文件不存在时走 init，存在时走 restore，
+# 同一次开机只会有一个真正执行。都挂在 multi-user 之前、modorder 之后。
+cat > "$S/rk3188-audio-init.service" <<'EOF'
+[Unit]
+Description=首次开机设定音频出厂音量
+After=sound.target rk3188-modorder.service
+Before=multi-user.target
+ConditionPathExists=!/var/lib/alsa/asound.state
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/rk3188-audio.sh init
+TimeoutStartSec=90
+StandardOutput=kmsg
+
+[Install]
+WantedBy=multi-user.target
+EOF
+cat > "$S/rk3188-audio-restore.service" <<'EOF'
+[Unit]
+Description=从落盘状态恢复音频音量
+After=sound.target rk3188-modorder.service
+Before=multi-user.target
+ConditionPathExists=/var/lib/alsa/asound.state
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/rk3188-audio.sh restore
+TimeoutStartSec=90
+StandardOutput=kmsg
+
+[Install]
+WantedBy=multi-user.target
+EOF
+mkdir -p "$S/multi-user.target.wants"
+for u in rk3188-audio-init.service rk3188-audio-restore.service; do
+  run systemctl enable "$u"
+  [ -L "$S/multi-user.target.wants/$u" ] || ln -sf "../$u" "$S/multi-user.target.wants/$u"
+done
+echo "  → 首次开机设 90% 并落盘，之后每次开机按落盘值恢复"
+
 echo "===== 18. SSH（INSTALL_SSH=${INSTALL_SSH}）====="
 case "$INSTALL_SSH" in
   yes|YES|true|TRUE|1)
@@ -1155,7 +1341,129 @@ case "$INSTALL_SSH" in
   *) echo "  → 跳过" ;;
 esac
 
-echo "===== 19. 收尾 ====="
+echo "===== 19. U 盘自动挂载 ====="
+# 为什么不用 udev 的 RUN+= 直接 mount：
+# systemd-udevd 给每个事件跑在独立的 mount namespace 里（MountFlags=slave），
+# 在那里 mount 会"成功"但对主命名空间不可见 —— 现象是 dmesg 不报错、
+# /media 下却什么都没有。所以 udev 只负责"叫人"，真正挂载交给 systemd 服务。
+#
+# 挂载点按卷标：/media/<卷标>；卷标缺失或含怪字符时退化成 /media/<设备名>。
+# 拔盘由 BindsTo=dev-*.device 触发服务 stop，走 ExecStop 卸载，不留挂载点。
+# 注意：udev 规则不支持反斜杠续行，整条必须写在一行里。
+cat > "$R/etc/udev/rules.d/99-usb-automount.rules" <<'EOF'
+# USB 分区插入 => 拉起挂载服务。IMPORT{builtin} 显式取一遍文件系统信息，
+# 不依赖 60-persistent-storage.rules 是否先跑过。
+ACTION=="add", SUBSYSTEM=="block", KERNEL=="sd[a-z][0-9]*", IMPORT{builtin}="blkid", ENV{ID_FS_TYPE}!="", TAG+="systemd", ENV{SYSTEMD_WANTS}+="rk3188-usb-mount@%k.service"
+EOF
+
+cat > "$S/rk3188-usb-mount@.service" <<'EOF'
+[Unit]
+Description=自动挂载 U 盘 /dev/%I
+BindsTo=dev-%i.device
+After=dev-%i.device
+Before=multi-user.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=40
+ExecStart=/usr/local/sbin/rk3188-usb-mount.sh mount %I
+ExecStop=/usr/local/sbin/rk3188-usb-mount.sh umount %I
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+cat > "$SH/rk3188-usb-mount.sh" <<'USB'
+#!/bin/sh
+# 由 build_rootfs.sh --inner 生成；模板单元 rk3188-usb-mount@.service 调用
+set -u
+ACTION="${1:-}"
+NAME="${2:-}"
+[ -n "$NAME" ] || exit 0
+DEV="/dev/$NAME"
+STATEDIR=/run/rk3188-usb
+STATE="$STATEDIR/$NAME"
+
+log() { echo "rk3188-usb: $*" > /dev/kmsg 2>/dev/null || true; }
+
+# 卷标转目录名：只把真正危险的字符换掉，中文等非 ASCII 原样保留
+# （用 tr -c 按 ASCII 白名单过滤会把中文卷标压成一片下划线，多个盘就撞名了）。
+# 长度按字节截到 48：vfat 卷标最多 11 字符、exfat 11、ntfs 32，正常碰不到这个上限。
+# "." 与 ".." 必须打回设备名，否则 /media/.. 会指到 /。
+safe_name() {
+    _v=$(printf '%s' "$1" | tr -d '\000-\037' | sed 's#[/\\:*?"<>|]#_#g; s# #_#g' | cut -b1-48)
+    case "$_v" in ''|.|..) _v="$2" ;; esac
+    printf '%s' "$_v"
+}
+
+case "$ACTION" in
+mount)
+    [ -b "$DEV" ] || { log "$DEV 不是块设备，跳过"; exit 0; }
+    # 分区表刚被内核解析完时 blkid 可能还是空的，给 5 秒窗口
+    i=0
+    FSTYPE=""
+    while [ "$i" -lt 20 ]; do
+        FSTYPE=$(blkid -o value -s TYPE "$DEV" 2>/dev/null || true)
+        [ -n "$FSTYPE" ] && break
+        i=$((i + 1)); sleep 0.25
+    done
+    [ -n "$FSTYPE" ] || { log "$DEV 没有可识别的文件系统，跳过"; exit 0; }
+
+    LABEL=$(blkid -o value -s LABEL "$DEV" 2>/dev/null || true)
+    [ -n "$LABEL" ] || LABEL="$NAME"
+    MNT="/media/$(safe_name "$LABEL" "$NAME")"
+    mkdir -p "$MNT" 2>/dev/null || true
+
+    if mountpoint -q "$MNT" 2>/dev/null; then
+        log "$MNT 已经是挂载点，跳过"
+        exit 0
+    fi
+
+    OK=0
+    case "$FSTYPE" in
+        ntfs3) mount -t ntfs3 "$DEV" "$MNT" 2>/dev/null && OK=1 ;;
+        ntfs)
+            # v18 内核带 ntfs3（可读写）；万一没编进去，退回老的只读 ntfs
+            if mount -t ntfs3 "$DEV" "$MNT" 2>/dev/null; then OK=1
+            elif mount -t ntfs -o ro "$DEV" "$MNT" 2>/dev/null; then OK=2
+            fi ;;
+        vfat|msdos) mount -t vfat -o umask=022 "$DEV" "$MNT" 2>/dev/null && OK=1 ;;
+        exfat) mount -t exfat -o umask=022 "$DEV" "$MNT" 2>/dev/null && OK=1 ;;
+        *) mount "$DEV" "$MNT" 2>/dev/null && OK=1 ;;
+    esac
+
+    if [ "$OK" = 0 ]; then
+        log "挂载 $DEV 失败（$FSTYPE），不留挂载点，也不影响开机"
+        rmdir "$MNT" 2>/dev/null || true
+        exit 0
+    fi
+
+    mkdir -p "$STATEDIR" 2>/dev/null || true
+    printf '%s\n' "$MNT" > "$STATE" 2>/dev/null || true
+    if [ "$OK" = 2 ]; then
+        log "已挂载 $DEV -> $MNT（$FSTYPE，只读：内核里没有 ntfs3 时的降级）"
+    else
+        log "已挂载 $DEV -> $MNT（$FSTYPE）"
+    fi
+    ;;
+umount)
+    MNT=""
+    [ -f "$STATE" ] && MNT=$(cat "$STATE" 2>/dev/null || true)
+    # /run 被清过时（重启后设备还在），按设备反查当前挂载点
+    [ -n "$MNT" ] || MNT=$(awk -v d="$DEV" '$1==d {print $2; exit}' /proc/mounts 2>/dev/null || true)
+    if [ -n "$MNT" ] && mountpoint -q "$MNT" 2>/dev/null; then
+        umount "$MNT" 2>/dev/null || umount -l "$MNT" 2>/dev/null || true
+        log "已卸载 $MNT"
+    fi
+    [ -n "$MNT" ] && { rmdir "$MNT" 2>/dev/null || true; }
+    rm -f "$STATE" 2>/dev/null || true
+    ;;
+esac
+exit 0
+USB
+
+echo "===== 20. 收尾 ====="
 # /etc/resolv.conf 定稿。前面为了 chroot 里能 apt，它是从构建机拷进来的，里面可能是
 # 127.0.0.53 或者云厂商内网 DNS —— 原样打进镜像，板子一换网络就解析不了。
 # 这里只写"第一口"的兜底值：保证没网、DHCP 没起来时也能解析。
