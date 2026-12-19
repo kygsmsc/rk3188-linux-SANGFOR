@@ -17,10 +17,12 @@ RK808-B 电源管理 / FE2.1 USB Hub。无 WiFi 芯片。
 .github/workflows/build.yml   在线编译：内核 → boot.img → rootfs.img → zip
 kernel/configs/3188_defconfig 来自 Armbian 21.05 rk3188 镜像的 config-5.10.27-rk3188（原样）
 kernel/dts/rk3188-adesk-std-200h-s.dts   板级设备树（按原厂加载顺序组织）
-kernel/patches/               板级驱动补丁（两个文件）
+kernel/patches/               板级驱动补丁（四个文件）
   0001-rk3188-board.patch      RTL8201F PHY / ARC EMAC / RK8xx MFD / 电源键 / dwc2
                                / ES8316 + Rockchip I2S / MS7210 RGB→HDMI（必打）
   0002-hdmi-tx-stability.patch MS7210 CTS 判稳 + 四轮重试（hdmi_stable 开关控制）
+  0003-emac-rx-fix.patch       ARC EMAC 接收加固：环 128→192 / 长度校验 / 重启后对齐 BD 游标（必打）
+  0004-ms7210-quiet-heartbeat.patch  心跳 dev_err→dev_dbg，login 后不再刷屏（跟随 hdmi_stable）
 build_rootfs.sh               rootfs.img 一条龙（单文件三段：公用层 / --inner chroot 配置 / 外层流程）
 flash/parameter.txt           主刷参数（root=/dev/mmcblk1p1）
 flash/parameter-shell.txt     救援参数（init=/bin/sh，系统起不来时用）
@@ -82,7 +84,7 @@ MAC 会被两层校验拦住：workflow 里先查格式；写 DTS 时那段 pyth
 |---|---|---|---|
 | `mali400` | 开 | Mali-400 GPU（lima） | `CONFIG_DRM_LIMA` + DTS `&gpu` |
 | `hantro` | 开 | H.264 硬解（vpu） | `CONFIG_VIDEO_HANTRO=m` + `_ROCKCHIP=y`，模块 `hantro-vpu.ko` 烘进 rootfs 并开机加载 |
-| `hdmi_stable` | 开 | ms7210 显示稳定性（CTS 判稳 + 四轮重试） | 是否打 `0002-hdmi-tx-stability.patch` |
+| `hdmi_stable` | 开 | ms7210 显示稳定性（CTS 判稳 + 四轮重试）+ 心跳降噪 | 是否打 `0002-hdmi-tx-stability.patch` 与 `0004-ms7210-quiet-heartbeat.patch` |
 | `cpu_max_mhz` | `full` | CPU 最高档：full / 1608 / 1416 / 1200 / 1008 | 板级 DTS 里 `/delete-node/` 删 OPP 高档 |
 | `cpu_governor` | `performance` | 调频策略：performance（性能版）/ ondemand（折中）/ powersave（省电版） | rootfs 写 `/etc/cpu-governor.conf` + `cpu-governor.service` |
 

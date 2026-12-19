@@ -943,12 +943,18 @@ echo "===== 10. 内存：内核参数 ====="
 # dirty_ratio 默认 20%（1GB 上 200MB）：一口气攒 200MB 脏页再刷，eMMC 只有
 # 几十 MB/s，攒越多刷的时候顿得越久。收紧到 10%/5%，写盘平滑。
 # vfs_cache_pressure=50：dentry/inode 留久一点，反复扫目录少读元数据。
-# swappiness=100：有 zram 时优先把冷页压进内存，而不是丢给 eMMC。
+# swappiness：以前设 100，理由是"有 zram 就优先压进内存"。实机打脸了 ——
+#   100 会把活跃页也往 swap 赶，zram 的压缩/解压全在 CPU 上做，换来的是
+#   CPU 打满 + 满屏 page fault。实测 free 掉到 13MB、swap used 冲到 408MB；
+#   改成 10 之后同样负载下回到 free 211MB、swap used 6MB。
+#   有 zram 不等于要狂换，10 才是这台 1GB 机器该有的值。
+# 顺带说明：min_free_kbytes 这一类没加。这台机器没有 OOM/碎片现场，
+#   加了只是猜；等真出现分配失败再按实测值加，不在稳定版里塞猜测项。
 cat > "$E/sysctl.d/99-lowmem.conf" <<'EOF'
 vm.dirty_background_ratio = 5
 vm.dirty_ratio = 10
 vm.vfs_cache_pressure = 50
-vm.swappiness = 100
+vm.swappiness = 10
 EOF
 
 echo "===== 11. 内存：zram 交换 ====="

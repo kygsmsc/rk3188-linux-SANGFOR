@@ -1,4 +1,4 @@
-规范版 v18
+规范版 v19
 kernel 6.12.117（页面可改）/ Ubuntu Base 22.04.5 或 Debian bookworm armhf
 v6: boot.img 头部校验改 8 字段
 v7: rootfs label 自检改 e2label + debugfs 关键文件检查
@@ -153,3 +153,39 @@ v18: 六处收口。内核只新增符号，发行版与分区逻辑一行未动
      · 审计新增六项：看门狗键名必须是 Sec（含 USec 直接判死）、modorder 不许有
        dwmac-rk、audio 两个 unit 必须 enable、usb 规则必须走 SYSTEMD_WANTS 且不许
        RUN+=、新增文件齐全性。正例（干跑产物）与四个反例单测全部按预期。
+v19: 三件事：串口掉字、随机死机、login 后刷屏；外加一处内存参数纠正。
+     · 串口缺字符/少行：去掉 keep_bootcon。早期控制台（earlyprintk）与正式控制台
+       （ttyS2）在启动中期会同时存在，同一行被两套驱动交错写出去，115200 下一挤
+       就串码、掉字。去掉后控制台只留一套。
+       这个参数在两处，必须同时改：flash/parameter.txt 的 CMDLINE 与板级 DTS 的
+       /chosen/bootargs（loader 行为因版本而异，只改一处等于赌运气）。构建时会把
+       两处逐字比对，不一致直接判死。
+     · 再加 loglevel=4：115200 折合约 11.5KB/s，boot 阶段满屏 INFO（mmc/clock/dma）
+       根本发不完，printk 环形缓冲一覆盖就是"少行"。压到 4 以后串口基本不拥堵。
+       loglevel 只控"往控制台打"，ring buffer 照收，dmesg 里一条不少。
+     · 随机死机：根因在 ARC EMAC 接收路径（驱动注释写明这是芯片缺陷：会停止接收）。
+       新增 0003-emac-rx-fix.patch，三处 ——
+         1) RX_BD_NUM 128→192：R_CTRL 里 RXBDNUM 是 8 位字段（RX_BD_NUM<<24），
+            上限 255。环 192KB→288KB，抗中断延迟 15ms→22ms。
+            不能照搬 512：512<<24 溢出成 0，等于告诉硬件环长为 0。
+         2) arc_emac_rx 收包前校验 pktlen>1536 就丢帧并归还 BD：原来 skb_put()
+            对 pktlen 毫不校验，BD 长度被写坏就是一次越界写 —— 花屏+锁死的来源。
+         3) arc_emac_restart 里重写 R_RX_RING/R_TX_RING：原来只把软件游标
+            last_rx_bd 归零，硬件内部 BD 游标不动，两边错位后要等硬件绕整整一圈
+            才恢复，恢复期收包近乎停摆。
+     · defconfig 抢占模型 PREEMPT_VOLUNTARY → PREEMPT。VOLUNTARY 下驱动里的长循环
+       （i2c 轮询、EMAC 重启时上百个 BD 逐个交还）不让出 CPU，整机就是"死"的；
+       完全抢占后同类路径降级为"卡一两秒"，看门狗和 systemd 还有机会接管。
+       回退只需 defconfig 里改回一行。
+     · login 后刷屏：0002 里的心跳打印用 dev_err（KERN_ERR=3），loglevel 压到 4
+       也盖不住。新增 0004-ms7210-quiet-heartbeat.patch（跟随 hdmi_stable）：
+       心跳降 dev_dbg（默认编译期去掉），状态真变化才留 dev_info（进 dmesg 不进控制台）。
+     · rootfs：vm.swappiness 100 → 10。100 会把活跃页也往 zram 赶，压缩/解压全压在
+       CPU 上，实测 free 掉到 13MB、swap used 408MB；改 10 之后 free 211MB、
+       swap used 6MB。有 zram 不等于要狂换。
+       没加 min_free_kbytes —— 这台机器没有 OOM/碎片现场，加了只是猜。
+     · CI 断言新增五条：RX_BD_NUM=192、oversized frame 校验在位、R_RX_RING 出现
+       不少于 2 次、心跳已无 dev_err、CONFIG_PREEMPT=y。任一不满足直接不出包。
+     · 撤回的两个方案（上一轮口头提过，均不成立）：RX_BD_NUM=512（8 位字段溢出）、
+       把 hclk_emac 钉到 148.5MHz（父链是 cpll 384M→aclk_peri_pre 192M→hclk_peri，
+       链路里没有 148.5 这一档，原厂也是 192M）。DTS 时钟一个字没动。
