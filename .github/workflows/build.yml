@@ -305,6 +305,31 @@ jobs:
             gcc-arm-linux-gnueabihf
           ${CROSS_COMPILE}gcc --version | head -1
 
+      - name: 校验 cmdline 两处一致（parameter.txt / DTS）
+        run: |
+          set -euo pipefail
+          # 同一个命令行摆在两个地方：flash/parameter.txt 的 CMDLINE，和板级 DTS 的
+          # /chosen/bootargs。到底哪一处生效取决于 loader 版本，只改一处等于赌运气，
+          # 所以这里逐字比对，不一致直接不出包（10 秒内失败，不用等内核编完）。
+          A=$(sed -n 's/^CMDLINE:\(.*\)$/\1/p' flash/parameter.txt | head -1 | sed 's/[[:space:]]*$//')
+          B=$(grep -o 'bootargs = "[^"]*"' kernel/dts/rk3188-adesk-std-200h-s.dts \
+                | sed 's/^bootargs = "//; s/"$//')
+          if [ -z "$A" ] || [ -z "$B" ]; then
+            echo "❌ 没抽到 cmdline（A='${A:0:20}...' B='${B:0:20}...'）"; exit 1
+          fi
+          if [ "$A" != "$B" ]; then
+            echo "❌ 两处 cmdline 不一致："
+            diff <(printf '%s\n' "$A" | tr ' ' '\n') <(printf '%s\n' "$B" | tr ' ' '\n') || true
+            exit 1
+          fi
+          if printf '%s' "$A" | grep -q 'keep_bootcon'; then
+            echo "❌ cmdline 里还留着 keep_bootcon（早期控制台与 ttyS2 会双写，串口掉字）"; exit 1
+          fi
+          if ! printf '%s' "$A" | grep -q 'loglevel=4'; then
+            echo "❌ cmdline 里没有 loglevel=4（boot 阶段 INFO 会灌爆 115200 的串口）"; exit 1
+          fi
+          echo "✅ cmdline 一致，${#A} 字节（mkbootimg cmdline 上限 512）"
+
       - name: 下载内核
         run: |
           set -euo pipefail
@@ -331,12 +356,20 @@ jobs:
           cd "linux-${KERNEL_VER}"
           # 0001 是板级驱动主体（RTL8201F / ARC EMAC / RK8xx MFD / 电源键 / 音频 /
           # ms7210 HDMI），四段原本分开，合成一个纯 diff 文件按序应用，少三个文件少三处出错点。
+          # 顺序固定：0001 板级主体 → 0002 ms7210 判稳（开关）→ 0003 EMAC 接收路径 → 0004 心跳降噪（跟 0002 走）
           PATCHES=(../kernel/patches/0001-rk3188-board.patch)
           if [ "${{ inputs.hdmi_stable }}" = "true" ]; then
             PATCHES+=(../kernel/patches/0002-hdmi-tx-stability.patch)
             echo "hdmi_stable=true → 追加 0002（ms7210 四轮重试 + CTS 判稳）"
           else
-            echo "hdmi_stable=false → 只打 0001（保留 ms7210 基本驱动，去掉重试/判稳）"
+            echo "hdmi_stable=false → 跳过 0002（保留 ms7210 基本驱动，去掉重试/判稳）"
+          fi
+          PATCHES+=(../kernel/patches/0003-emac-rx-fix.patch)
+          if [ "${{ inputs.hdmi_stable }}" = "true" ]; then
+            PATCHES+=(../kernel/patches/0004-ms7210-quiet-heartbeat.patch)
+            echo "hdmi_stable=true → 追加 0004（心跳 dev_err 降为 dev_dbg）"
+          else
+            echo "hdmi_stable=false → 跳过 0004（基本驱动里没有心跳打印）"
           fi
           for p in "${PATCHES[@]}"; do
             echo "----- 打 $(basename "$p") -----"
@@ -346,6 +379,21 @@ jobs:
             || { echo "❌ ms7210 驱动没落地"; exit 1; }
           grep -q "adesk-pwrkey.o" drivers/input/misc/Makefile \
             || { echo "❌ 电源键驱动没登记"; exit 1; }
+
+          # ---- v19 断言：这三处是死机/串口/刷屏的根因修复，缺一处宁可不出包 ----
+          grep -qE 'define RX_BD_NUM[[:space:]]+192' drivers/net/ethernet/arc/emac.h \
+            || { echo "❌ EMAC 接收环没扩到 192（128 太小，突发就溢出）"; exit 1; }
+          grep -q "oversized frame" drivers/net/ethernet/arc/emac_main.c \
+            || { echo "❌ EMAC 接收长度校验没落地（BD 坏长度会越界写）"; exit 1; }
+          test "$(grep -c 'arc_reg_set(priv, R_RX_RING' drivers/net/ethernet/arc/emac_main.c)" -ge 2 \
+            || { echo "❌ EMAC 重启后没重写描述符基址（软/硬游标会错位）"; exit 1; }
+          if [ "${{ inputs.hdmi_stable }}" = "true" ]; then
+            grep -q 'dev_dbg(dev, "ms7210: watch' drivers/video/ms7210/ms7210.c \
+              || { echo "❌ 心跳没降到 dev_dbg"; exit 1; }
+            if grep -q 'dev_err(dev, "ms7210: watch' drivers/video/ms7210/ms7210.c; then
+              echo "❌ 心跳还在用 dev_err(KERN_ERR=3)，loglevel 压不住，login 后必刷屏"; exit 1
+            fi
+          fi
           echo "✅ 补丁全部就位"
 
       - name: 生成 .config（教程流程 + 开关）
@@ -436,6 +484,11 @@ jobs:
             || { echo "❌ CONFIG_NLS_DEFAULT 不是 utf8（ntfs3 的 load_nls_default 读它）"; fail=1; }
           grep -q '^CONFIG_FAT_DEFAULT_IOCHARSET="utf8"' .config \
             || { echo "❌ CONFIG_FAT_DEFAULT_IOCHARSET 不是 utf8（vfat 中文名会乱码）"; fail=1; }
+          # 抢占模型必须是完全抢占。PREEMPT_VOLUNTARY 下驱动里的长循环
+          # （i2c 轮询、EMAC 重启时把上百个 BD 逐个交还硬件）会把整机冻住，用户看到的就是"死机"；
+          # 改成完全抢占后同类路径退化成"卡一两秒"，看门狗和 systemd 还能接管。
+          grep -q "^CONFIG_PREEMPT=y" .config \
+            || { echo "❌ 内核不是 CONFIG_PREEMPT=y（VOLUNTARY 会让驱动长循环冻住全机）"; fail=1; }
           if [ "${{ inputs.mali400 }}" = "true" ]; then
             grep -q "^CONFIG_DRM_LIMA=y" .config || { echo "❌ CONFIG_DRM_LIMA 没进"; fail=1; }
           fi
@@ -774,6 +827,11 @@ jobs:
           dtb      : dtb-1080p.dtb / dtb-720p.dtb（各一份，便于核对或单换设备树）
           U 盘     : 插入自动挂到 /media/<卷标>，拔出自动卸载；NTFS 走 ntfs3，可读写
           看门狗   : dw_wdt + systemd，30s 不喂狗整机复位（RebootWatchdogSec=5min 兜底）
+          网口     : ARC EMAC 接收环 128→192 + 收包长度校验 + 重启后重写 BD 基址
+                     （长时间满速下载不再 "restarting stalled EMAC"，硬挂降级为卡顿）
+          串口     : 去掉 keep_bootcon（早期控制台与 ttyS2 双写会掉字）+ loglevel=4
+                     完整启动日志仍在 dmesg 里，dmesg -w 可看
+          抢占     : CONFIG_PREEMPT=y（驱动长循环不再冻住整机）
           音频     : 首次开机设 90% 音量并落盘，之后按落盘值恢复（本板只有 3.5mm 耳机口）
           刷写     : boot.img 或 boot-720p.img 二选一 → boot 分区；rootfs.img → rootfs 分区；loader 用 parameter.txt
                      两档 display 共用同一份 rootfs.img，只换 boot 文件，其余步骤完全相同
