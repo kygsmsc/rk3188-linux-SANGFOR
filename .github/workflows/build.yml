@@ -365,10 +365,14 @@ jobs:
             CONFIG_PARTITION_ADVANCED CONFIG_CMDLINE_PARTITION
             CONFIG_MMC_DW CONFIG_MMC_DW_ROCKCHIP
             CONFIG_EXT4_FS CONFIG_EXT4_FS_POSIX_ACL
-            CONFIG_DW_WATCHDOG CONFIG_MFD_RK8XX_I2C CONFIG_REGULATOR_RK808
+            CONFIG_DW_WATCHDOG CONFIG_WATCHDOG_SYSFS
+            CONFIG_MFD_RK8XX_I2C CONFIG_REGULATOR_RK808
             CONFIG_DRM_ROCKCHIP CONFIG_DRM_PANEL_SIMPLE
             CONFIG_SND_SOC_ES8316 CONFIG_SND_SIMPLE_CARD
-            CONFIG_RTC_DRV_HYM8563 CONFIG_KEYBOARD_GPIO CONFIG_LEDS_GPIO
+            CONFIG_RTC_DRV_HYM8563 CONFIG_RTC_DRV_RK808
+            CONFIG_NTFS3_FS CONFIG_NTFS3_LZX_XPRESS
+            CONFIG_NLS_UTF8 CONFIG_NLS_CODEPAGE_437
+            CONFIG_KEYBOARD_GPIO CONFIG_LEDS_GPIO
             CONFIG_MDIO_GPIO CONFIG_I2C_GPIO CONFIG_ROCKCHIP_IODOMAIN
             CONFIG_MARVELL_PHY CONFIG_SMSC_PHY
             CONFIG_CPU_FREQ CONFIG_CPU_FREQ_DEFAULT_GOV_PERFORMANCE
@@ -380,6 +384,11 @@ jobs:
           done
           scripts/config --disable CONFIG_ARM_ATAG_DTB_COMPAT_CMDLINE_EXTEND || true
           scripts/config --set-str CONFIG_LOCALVERSION "-rk3188"
+          # 文件名编码：ntfs3 的 load_nls_default() 读的是 CONFIG_NLS_DEFAULT，
+          # 默认只有 iso8859-1，那样 U 盘上中文名会是乱码；FAT 的默认 iocharset 同理。
+          # 这两条配合 ENABLE 里的 CONFIG_NLS_UTF8=y 才完整。
+          scripts/config --set-str CONFIG_NLS_DEFAULT "utf8"
+          scripts/config --set-str CONFIG_FAT_DEFAULT_IOCHARSET "utf8"
 
           # ---- 开关 mali400 ----
           if [ "${{ inputs.mali400 }}" = "true" ]; then
@@ -408,12 +417,25 @@ jobs:
           # 早期版本曾把它写进断言，CI 会直接判死。
           for sym in CONFIG_PARTITION_ADVANCED CONFIG_CMDLINE_PARTITION \
                      CONFIG_MMC_DW_ROCKCHIP CONFIG_EXT4_FS CONFIG_DW_WATCHDOG \
+                     CONFIG_WATCHDOG_SYSFS CONFIG_NTFS3_FS \
                      CONFIG_MFD_RK8XX_I2C CONFIG_REGULATOR_RK808 CONFIG_DRM_ROCKCHIP; do
             if ! grep -q "^${sym}=y" .config; then
               echo "❌ ${sym} 没进 .config"
               fail=1
             fi
           done
+          # rk808 内建 RTC 跟着 MFD 走：MFD_RK8XX_I2C 是 m 时它合法上限也是 m，
+          # 所以只判 y/m，不判死 y。
+          grep -qE '^CONFIG_RTC_DRV_RK808=[ym]' .config \
+            || { echo "❌ CONFIG_RTC_DRV_RK808 既不是 y 也不是 m"; fail=1; }
+          # 文件名编码三件套，缺一个中文名就乱码（ntfs3 会直接挂不上）
+          for sym in CONFIG_NLS_UTF8; do
+            grep -qE "^${sym}=[ym]" .config || { echo "❌ ${sym} 缺失，U 盘中文名会乱码"; fail=1; }
+          done
+          grep -q '^CONFIG_NLS_DEFAULT="utf8"' .config \
+            || { echo "❌ CONFIG_NLS_DEFAULT 不是 utf8（ntfs3 的 load_nls_default 读它）"; fail=1; }
+          grep -q '^CONFIG_FAT_DEFAULT_IOCHARSET="utf8"' .config \
+            || { echo "❌ CONFIG_FAT_DEFAULT_IOCHARSET 不是 utf8（vfat 中文名会乱码）"; fail=1; }
           if [ "${{ inputs.mali400 }}" = "true" ]; then
             grep -q "^CONFIG_DRM_LIMA=y" .config || { echo "❌ CONFIG_DRM_LIMA 没进"; fail=1; }
           fi
@@ -750,6 +772,9 @@ jobs:
           boot-720p.img: 同上，显示 1280x720@60（dclk 74.25MHz，原厂 TTL 实测档）
           rootfs.img: ${{ matrix.distro }} ${{ matrix.version }}，${{ inputs.rootfs_size }} ext4，label=rootfs
           dtb      : dtb-1080p.dtb / dtb-720p.dtb（各一份，便于核对或单换设备树）
+          U 盘     : 插入自动挂到 /media/<卷标>，拔出自动卸载；NTFS 走 ntfs3，可读写
+          看门狗   : dw_wdt + systemd，30s 不喂狗整机复位（RebootWatchdogSec=5min 兜底）
+          音频     : 首次开机设 90% 音量并落盘，之后按落盘值恢复（本板只有 3.5mm 耳机口）
           刷写     : boot.img 或 boot-720p.img 二选一 → boot 分区；rootfs.img → rootfs 分区；loader 用 parameter.txt
                      两档 display 共用同一份 rootfs.img，只换 boot 文件，其余步骤完全相同
           EOF
